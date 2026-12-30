@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#151c29"/><stop offset="1" stop-color="#07090d"/></linearGradient>
+    <linearGradient id="e" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a475c"/><stop offset="1" stop-color="#141a24"/></linearGradient>
+    <filter id="b" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="26"/></filter>
+    <pattern id="d" x="100" y="100" width="82.4" height="82.4" patternUnits="userSpaceOnUse"><circle cx="41" cy="41" r="4.5" fill="#26303f"/></pattern>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#d)"/>
+  <rect x="103" y="103" width="818" height="818" rx="182" fill="none" stroke="url(#e)" stroke-width="6"/>
+  <g fill="none" stroke-linecap="round" id="s">
+    <g filter="url(#b)" opacity=".75">
+      <path d="M540 262c-60-36-112 4-124 90l-52 326c-14 90-64 130-126 92" stroke="#62f0d2" stroke-width="56"/>
+      <path d="M598 470H796M598 598H796" stroke="#ff5ca8" stroke-width="56"/>
+    </g>
+    <path d="M540 262c-60-36-112 4-124 90l-52 326c-14 90-64 130-126 92" stroke="#62f0d2" stroke-width="54"/>
+    <path d="M598 470H796M598 598H796" stroke="#ff5ca8" stroke-width="54"/>
+  </g>
+</svg>

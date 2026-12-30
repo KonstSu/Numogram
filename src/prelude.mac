@@ -1,0 +1,37 @@
+/* Loaded into Maxima at its start, joined to one line. */
+display2d:false$ linel:1000000$
+assume(u_m>0,u_kg>0,u_s>0,u_A>0,u_K>0,u_mol>0,u_cd>0,u_bit>0)$
+/* Numbers for results with an imaginary part or typed with decimals. */
+cc_number(r,dec):=if not atom(r) and is(op(r)=cc_only) then "" else if not freeof(%i,r) then float(rectform(r)) else if dec then float(r) else ""$
+/* Definite integrals are compared with a numeric one. */
+cc_int(f,x,a,b):=block([r,q,v],
+ r:integrate(f,x,a,b),
+ if delete(inf,delete(minf,delete(x,listofvars([f,a,b]))))#[] then return(r),
+ q:errcatch(if a=minf or b=inf or a=inf or b=minf then quad_qagi(f,x,a,b) else quad_qags(f,x,a,b)),
+ if q=[] or not listp(q[1]) or not numberp(q[1][1]) or q[1][4]#0 then return(r),
+ q:q[1][1],
+ if not freeof(nounify(integrate),r) or not freeof(%i,r) or not freeof(gamma_incomplete,r) then return(cc_only(q)),
+ v:float(rectform(r)),
+ if numberp(v) and abs(v-q)>1.0e-6*(1+abs(q)) then return(cc_differs(r,q)),
+ r)$
+cc_loaded:[]$
+cc_load(p):=if not member(p,cc_loaded) then block([r:errcatch(load(p))],if r=[] then error("CC: Maxima cannot load its package",p),cc_loaded:cons(p,cc_loaded))$
+cc_tidy(r):=block([x:expand(r)],if slength(string(x))<slength(string(r)) then x else r)$
+cc_solve(e,[xs]):=block([x,r,p],
+ x:if xs=[] then listofvars(e) else xs[1],
+ if listp(x) and length(x)=1 and not listp(e) then x:x[1],
+ r:if listp(x) or listp(e) then solve(e,x) else solve([e],[x]),
+ if listp(x) or listp(e) or not listp(r) then return(r),
+ r:map(lambda([s],if listp(s) then s[1] else s),r),
+ p:if is(op(e)="=") then lhs(e)-rhs(e) else e,
+ p:errcatch(expand(num(ratsimp(p)))),
+ if r#[] and (not every(lambda([s],lhs(s)=x and freeof(x,rhs(s))),r) or (not freeof(%i,r) and slength(string(r))>120)) then
+  (if p#[] and listofvars(p[1])=[x] and polynomialp(p[1],[x]) then return(cc_only(allroots(p[1]))),
+   if not every(lambda([s],lhs(s)=x and freeof(x,rhs(s))),r) then error("CC: No closed form. A number: nsolve(equation, x, from, to)")),
+ r)$
+cc_nsolve(e,x,a,b):=block([r:errcatch(find_root(e,x,a,b))],
+ if r=[] or not numberp(r[1]) then error("CC: No change of sign between these limits") else cc_only([x=r[1]]))$
+cc_simp(e):=block([best:e],
+ for f in [fullratsimp(e),trigsimp(e),trigsimp(fullratsimp(e)),trigreduce(e),factor(e),logcontract(e)] do
+  if slength(string(f))<slength(string(best)) then best:f,
+ best)$

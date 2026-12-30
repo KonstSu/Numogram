@@ -1,0 +1,469 @@
+//! The sheet: lines of text in, results out. Everything is worked out again on every change.
+use crate::{
+    eval::{self, No},
+    expr::{self, Ex, Names, Statement, Trouble, call, sym},
+    maxima::{Answers, Reply, assumption, readable},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum View {
+    Empty,
+    /// A number, with its unit; fits on the line of the input.
+    Value(Ex),
+    /// Something to typeset below the input.
+    Formula(Ex),
+    /// Maxima is at work.
+    Pending,
+    Ask { question: String, text: String },
+    /// `true`: likely unfinished typing, not worth a message at the cursor.
+    Error(String, bool),
+}
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub view: View,
+    /// The input as a formula: what the line shows while the cursor is elsewhere.
+    pub typed: Option<Ex>,
+    /// The name that this line gives a meaning.
+    pub defines: Option<String>,
+    /// The result says nothing that the input does not say: R = 5 Ω
+    pub plain: bool,
+    /// The result alone, for the clipboard.
+    pub result: Option<Ex>,
+    pub approx: Option<Ex>,
+    pub notes: Vec<String>,
+    /// Question and answer that the result rests on, and how to say it.
+    pub assumed: Vec<(String, String)>,
+}
+impl Row {
+    fn new(view: View) -> Row {
+        Row { view, typed: None, defines: None, plain: false, result: None, approx: None, notes: vec![], assumed: vec![] }
+    }
+    pub fn text(&self) -> Option<String> {
+        self.result.as_ref().map(Ex::text)
+    }
+}
+#[derive(Clone)]
+enum Def {
+    Var(Ex),
+    Fun(Vec<String>, Ex, Env),
+    /// Its value is still on the way, or it has none.
+    Waiting,
+    Broken,
+}
+type Env = Rc<HashMap<String, Def>>;
+type External = Rc<HashMap<String, String>>;
+struct Scope(Env, External);
+impl Names for Scope {
+    fn function(&self, n: &str) -> bool {
+        matches!(self.0.get(n), Some(Def::Fun(..)))
+    }
+    fn variable(&self, n: &str) -> bool {
+        self.0.get(n).is_some_and(|d| !matches!(d, Def::Fun(..)))
+    }
+    fn external(&self, n: &str) -> bool {
+        self.1.contains_key(n)
+    }
+}
+
+#[derive(Default)]
+pub struct Sheet {
+    pub digits: usize,
+    pub answers: Answers,
+    pub cache: HashMap<String, Reply>,
+    /// Functions of Maxima and the packages they need.
+    pub external: External,
+}
+enum Stop {
+    Pending,
+    Wrong(String),
+}
+struct Found {
+    result: Ex,
+    approx: Option<Ex>,
+    notes: Vec<String>,
+    asked: Vec<(String, String)>,
+    /// Whether Maxima worked on it.
+    cas: bool,
+    question: Option<String>,
+}
+
+/// A line without its remark.
+pub fn code(line: &str) -> &str {
+    line[..remark(line).unwrap_or(line.len())].trim()
+}
+/// Where the remark of a line begins.
+pub fn remark(line: &str) -> Option<usize> {
+    line.find('#').into_iter().chain(line.find("//")).min()
+}
+impl Sheet {
+    /// Results of all lines, and what to ask Maxima.
+    pub fn run(&self, text: &str) -> (Vec<Row>, Vec<String>) {
+        let mut env: Env = Rc::new(HashMap::new());
+        let mut wanted = vec![];
+        let rows = text.split('\n').map(|line| self.line(line, &mut env, &mut wanted)).collect();
+        (rows, wanted)
+    }
+    pub fn learn(&mut self, query: String, reply: Reply) {
+        self.cache.insert(query, reply);
+    }
+    /// A new answer, or none, to a question of Maxima.
+    pub fn answer(&mut self, question: &str, answer: Option<&str>) {
+        match answer {
+            Some(a) => drop(self.answers.insert(question.into(), a.into())),
+            None => drop(self.answers.remove(question)),
+        }
+        self.cache.retain(|_, r| match r {
+            Reply::Ask(q) => q != question,
+            Reply::Done { asked, .. } => !asked.contains_key(question),
+            Reply::Failed(_) => true,
+        });
+    }
+
+    fn line(&self, line: &str, env: &mut Env, wanted: &mut Vec<String>) -> Row {
+        let code = code(line);
+        if code.is_empty() { return Row::new(View::Empty) }
+        let parsed = expr::parse(code, &Scope(env.clone(), self.external.clone()));
+        let (typed, defines) = match &parsed {
+            Ok(p) => match &p.what {
+                Statement::Expr(e) => (Some(e.clone()), None),
+                Statement::Var(n, e) => (Some(call("define", vec![sym(n.as_str()), e.clone()])), Some(n.clone())),
+                Statement::Fun(n, a, e) => (Some(call("define", vec![call(n, a.iter().map(|a| sym(a.as_str())).collect()), e.clone()])), Some(n.clone())),
+            },
+            Err(_) => (None, None),
+        };
+        let input = parsed.as_ref().ok().map(|p| match &p.what { Statement::Expr(e) | Statement::Var(_, e) | Statement::Fun(_, _, e) => e.text() });
+        let mut row = self.parsed(code, parsed, env, wanted);
+        row.plain = row.approx.is_none() && row.notes.is_empty() && row.result.as_ref().is_some_and(|r| Some(r.text()) == input);
+        Row { typed, defines, ..row }
+    }
+    fn parsed(&self, code: &str, parsed: Result<expr::Parsed, Trouble>, env: &mut Env, wanted: &mut Vec<String>) -> Row {
+        let p = match parsed {
+            Ok(p) => p,
+            Err(t) => {
+                // The name keeps its old value nowhere: lines below must not go on with it.
+                if let Some((name, _)) = code.split_once('=') && name.trim().chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    Rc::make_mut(env).insert(name.trim().into(), Def::Broken);
+                }
+                return Row::new(match t {
+                    Trouble::Unfinished => View::Error("This is not finished".into(), true),
+                    Trouble::Wrong(s) => View::Error(s, false),
+                });
+            }
+        };
+        let (name, params, ex) = match p.what {
+            Statement::Expr(e) => (None, None, e),
+            Statement::Var(n, e) => (Some(n), None, e),
+            Statement::Fun(n, a, e) => (Some(n), Some(a), e),
+        };
+        let bound = params.clone().unwrap_or_default();
+        let alone = name.is_none() && matches!(&ex, Ex::Sym(_));
+        let solve_it = match (&name, &ex) {
+            // x^2 = 4 on its own is a question
+            (None, Ex::Eq(..)) => {
+                let free: Vec<Rc<str>> = self.resolve(&ex, env, &bound, &mut vec![]).map(|e| e.free().into_iter().collect()).unwrap_or_default();
+                match &free[..] {
+                    [x] => Some(call("solve", vec![ex.clone(), sym(x.clone())])),
+                    _ => return Row::new(View::Error("An equation: use solve(…, x)".into(), false)),
+                }
+            }
+            _ => None,
+        };
+        let asked = solve_it.as_ref().unwrap_or(&ex);
+        let cas_typed = asked.any(&|e| matches!(e, Ex::Call(n, _) if expr::symbolic(n)));
+        if p.unclosed && cas_typed { return Row::new(View::Error("A bracket is open".into(), true)) }
+
+        let found = self.resolve(asked, env, &bound, &mut vec![]).and_then(|r| self.work(&r, wanted, params.is_some()).map(|f| (r, f)));
+        let (resolved, found) = match found {
+            Ok(x) => x,
+            Err(stop) => {
+                if let Some(n) = name { Rc::make_mut(env).insert(n, if matches!(stop, Stop::Pending) { Def::Waiting } else { Def::Broken }); }
+                return Row::new(match stop { Stop::Pending => View::Pending, Stop::Wrong(s) => View::Error(s, false) });
+            }
+        };
+        if let Some(q) = found.question {
+            if let Some(n) = name { Rc::make_mut(env).insert(n, Def::Waiting); }
+            return Row::new(View::Ask { text: readable(&q), question: q });
+        }
+        // What the name stands for in the lines below.
+        let kept = match &found.result {
+            r if found.cas => r.clone(),
+            _ => match eval::eval(&resolved) {
+                Ok(q) => Ex::Val(Rc::new(q), Rc::new(strip(&resolved))),
+                Err(_) => resolved.clone(),
+            },
+        };
+        let mut notes = found.notes;
+        for h in &p.hidden {
+            let long = crate::units::long_name(h);
+            notes.push(if long.is_empty() || long == h { format!("{h} is your variable here, not the unit") } else { format!("{h} is your variable here. The unit: {long}") });
+        }
+        if p.doubtful { notes.push(format!("Read as {}", ex.text())) }
+        if let Some(params) = params {
+            let n = name.unwrap();
+            let captured = env.clone();
+            let show = found.cas && cas_typed;
+            Rc::make_mut(env).insert(n, Def::Fun(params, if show { found.result.clone() } else { ex }, captured));
+            let mut row = Row::new(if show { View::Formula(found.result.clone()) } else { View::Empty });
+            row.result = show.then_some(found.result);
+            row.notes = notes;
+            row.assumed = found.asked;
+            return row;
+        }
+        Rc::make_mut(env).insert("ans".into(), Def::Var(kept.clone()));
+        if let Some(n) = name { Rc::make_mut(env).insert(n, Def::Var(kept)); }
+
+        let view = if !found.cas {
+            View::Value(found.result.clone())
+        } else if alone && found.result == ex {
+            View::Error(format!("{} has no value", ex.text()), true)
+        } else {
+            View::Formula(found.result.clone())
+        };
+        Row { view, typed: None, defines: None, plain: false, result: Some(found.result), approx: found.approx, notes, assumed: found.asked }
+    }
+
+    /// Puts values in the place of names. What stays is a unit, a number or a free name.
+    fn resolve(&self, e: &Ex, env: &Env, bound: &[String], within: &mut Vec<String>) -> Result<Ex, Stop> {
+        let mut stop = None;
+        let r = self.resolved(e, env, bound, within, &mut stop);
+        match stop { Some(s) => Err(s), None => Ok(r) }
+    }
+    fn resolved(&self, e: &Ex, env: &Env, bound: &[String], within: &mut Vec<String>, stop: &mut Option<Stop>) -> Ex {
+        if stop.is_some() { return e.clone() }
+        match e {
+            Ex::Sym(s) if !bound.iter().any(|b| **b == **s) && !within.iter().any(|w| **w == **s) => match env.get(&**s) {
+                Some(Def::Var(v @ Ex::Val(..))) => v.clone(),
+                Some(Def::Var(v)) => {
+                    // y = x^2 above x = 3: the later value counts, but x = x + 1 must end.
+                    within.push(s.to_string());
+                    let r = self.resolved(v, env, bound, within, stop);
+                    within.pop();
+                    r
+                }
+                Some(Def::Waiting) => { *stop = Some(Stop::Pending); e.clone() }
+                Some(Def::Broken) => { *stop = Some(Stop::Wrong(format!("{s} has an error above"))); e.clone() }
+                Some(Def::Fun(..)) => { *stop = Some(Stop::Wrong(format!("{s} is a function: {s}(…)"))); e.clone() }
+                None => constant(s).unwrap_or_else(|| e.clone()),
+            },
+            Ex::Call(n, args) => match env.get(&**n) {
+                Some(Def::Fun(params, body, theirs)) => {
+                    if params.len() != args.len() {
+                        *stop = Some(Stop::Wrong(format!("{n} takes {} value{}", params.len(), if params.len() == 1 { "" } else { "s" })));
+                        return e.clone();
+                    }
+                    let mut inner = (**theirs).clone();
+                    for (p, a) in params.iter().zip(args) {
+                        let a = self.resolved(a, env, bound, within, stop);
+                        let a = match eval::eval(&a) { Ok(q) if a.size(300) > 300 => Ex::Val(Rc::new(q), Rc::new(a)), _ => a };
+                        inner.insert(p.clone(), Def::Var(Ex::List(vec![a])));
+                    }
+                    let r = self.resolved(body, &Rc::new(inner), &[], &mut vec![], stop);
+                    // A list of one marks a value from outside, whose names must not be looked up again.
+                    unwrap(&r)
+                }
+                _ => {
+                    let mut own = bound.to_vec();
+                    if expr::binds(n) {
+                        let mut names = args.get(1).map(names_in).unwrap_or_default();
+                        if expr::third_is_a_name(n) { names.extend(args.get(2).map(names_in).unwrap_or_default()) }
+                        own.extend(names);
+                    }
+                    e.map(&mut |a| self.resolved(a, env, &own, within, stop))
+                }
+            },
+            Ex::List(_) if within.last().is_some_and(|w| matches!(env.get(w), Some(Def::Var(Ex::List(l))) if l.len() == 1)) => e.clone(),
+            _ => e.map(&mut |a| self.resolved(a, env, bound, within, stop)),
+        }
+    }
+
+    fn work(&self, e: &Ex, wanted: &mut Vec<String>, quiet: bool) -> Result<Found, Stop> {
+        if e.size(20_000) >= 20_000 { return Err(Stop::Wrong("This expression is too large".into())) }
+        let symbolic = !e.free().is_empty() || e.any(&|e| matches!(e, Ex::Call(n, _) if expr::symbolic(n)) || matches!(e, Ex::List(_)));
+        if !symbolic {
+            let to_radix = match e { Ex::Conv(_, t) => match &**t { Ex::Sym(s) => Some(s.clone()), _ => None }, _ => None };
+            let value = eval::eval(e).and_then(|q| match &to_radix { Some(t) => eval::radix(&q, t), None => Ok(eval::show(&q, self.digits)) });
+            match value {
+                Ok(result) => return Ok(Found { result, approx: None, notes: vec![], asked: vec![], cas: false, question: None }),
+                Err(No::Wrong(s)) => return Err(Stop::Wrong(s)),
+                Err(No::NotReal) => {}
+            }
+        } else if quiet && !e.any(&|e| matches!(e, Ex::Call(n, _) if expr::symbolic(n))) {
+            // A function definition without work for Maxima.
+            return Ok(Found { result: e.clone(), approx: None, notes: vec![], asked: vec![], cas: true, question: None });
+        }
+        let target = match e { Ex::Conv(_, u) => Some(u.clone()), _ => None };
+        let mut query = e.maxima();
+        let mut packages: Vec<&String> = vec![];
+        e.each(&mut |e| if let Ex::Call(n, _) = e && let Some(p) = self.external.get(&**n) && !p.is_empty() && !packages.contains(&p) { packages.push(p) });
+        for p in packages { query = format!("(cc_load(\"{p}\"),{query})") }
+        wanted.push(query.clone());
+        match self.cache.get(&query) {
+            None => Err(Stop::Pending),
+            Some(Reply::Failed(s)) => Err(Stop::Wrong(s.clone())),
+            Some(Reply::Ask(q)) => Ok(Found { result: e.clone(), approx: None, notes: vec![], asked: vec![], cas: true, question: Some(q.clone()) }),
+            Some(Reply::Done { result, approx, notes, asked }) => {
+                let asked = asked.iter().map(|(q, a)| (q.clone(), assumption(q, a))).collect();
+                let mut notes = notes.clone();
+                if ["ind", "und"].contains(&&**result) { return Err(Stop::Wrong("The limit does not exist".into())) }
+                if result == "infinity" { notes.push("The sign depends on the side: add right or left".into()) }
+                if result == "all" { return Err(Stop::Wrong("Every value is a solution".into())) }
+                if result == "[]" { return Err(Stop::Wrong("There is no solution".into())) }
+                let Some(mut r) = expr::parse_maxima(result).map(|r| tidy(&r, self.digits)) else {
+                    return Ok(Found { result: sym(result.replace("v_", "")), approx: None, notes, asked, cas: true, question: None });
+                };
+                let mut only = false;
+                match &r {
+                    Ex::Call(n, a) if &**n == "cc_only" => { only = true; r = self.numbers(&a[0]).unwrap_or(a[0].clone()) }
+                    Ex::Call(n, a) if &**n == "cc_differs" => {
+                        notes.push(format!("Check this: a numeric integral gives {}", self.numbers(&a[1]).map_or(a[1].text(), |x| x.text())));
+                        r = a[0].clone();
+                    }
+                    _ => {}
+                }
+                if only { notes.push("Numeric result".into()) }
+                // A plain quantity in the end: show it as one.
+                if r.free().is_empty() && r.any(&|e| matches!(e, Ex::Unit(_))) && let Ok(q) = eval::eval(&match target { Some(u) => Ex::Conv(Rc::new(r.clone()), u), None => r.clone() }) {
+                    return Ok(Found { result: eval::show(&q, self.digits), approx: None, notes, asked, cas: true, question: None });
+                }
+                // One solution of several equations.
+                if let Ex::List(l) = &r && let [Ex::List(only)] = &l[..] { r = Ex::List(only.clone()) }
+                let theirs = expr::parse_maxima(approx).filter(|_| !approx.is_empty()).map(|a| self.numbers(&a).unwrap_or(a));
+                let mut about = if only { None } else { theirs.filter(|a| a.free().is_subset(&r.free())).or_else(|| self.numbers(&r)) };
+                if about.is_some() && r.any(&|e| matches!(e, Ex::Unit(_))) { r = about.take().unwrap() }
+                if query.contains("/10^") && !matches!(r, Ex::List(_) | Ex::Eq(..)) && about.is_some() {
+                    // Typed with decimals: 0.75 x² and not 3/4 x².
+                    r = about.take().unwrap();
+                }
+                Ok(Found { approx: about.filter(|a| *a != r), result: r, notes, asked, cas: true, question: None })
+            }
+        }
+    }
+    /// The same with every part that has a value as a decimal number; None if nothing has.
+    fn numbers(&self, e: &Ex) -> Option<Ex> {
+        match e {
+            Ex::Call(n, l) if &**n == "matrix" => {
+                let new: Vec<_> = l.iter().map(|e| self.numbers(e)).collect();
+                new.iter().any(Option::is_some).then(|| Ex::Call(n.clone(), new.into_iter().zip(l).map(|(n, o)| n.unwrap_or(o.clone())).collect()))
+            }
+            Ex::List(l) => {
+                let new: Vec<_> = l.iter().map(|e| self.numbers(e)).collect();
+                new.iter().any(Option::is_some).then(|| Ex::List(new.into_iter().zip(l).map(|(n, o)| n.unwrap_or(o.clone())).collect()))
+            }
+            Ex::Eq(a, b) => Some(Ex::Eq(a.clone(), Rc::new(self.numbers(b)?))),
+            _ => {
+                if e.free().is_empty() && let Ok(q) = eval::eval(e) { return Some(eval::show(&q, self.digits)) }
+                // 1.4142135623730951 i: the parts that are numbers, rounded
+                let has_float = e.any(&|e| matches!(e, Ex::Num(n) if n.contains(['.', 'e'])));
+                has_float.then(|| self.rounded(e))
+            }
+        }
+    }
+    fn rounded(&self, e: &Ex) -> Ex {
+        let zero = |e: &Ex| matches!(e, Ex::Num(n) if &**n == "0");
+        let one = |e: &Ex| matches!(e, Ex::Num(n) if &**n == "1");
+        match e {
+            Ex::Num(n) if n.contains(['.', 'e']) => {
+                let v = crate::num::parse(n);
+                // Maxima works with 16 digits here.
+                eval::number(&v, self.digits.min(14))
+            }
+            Ex::Mul(a, b) => {
+                let (a, b) = (self.rounded(a), self.rounded(b));
+                if one(&a) { b } else if zero(&a) || zero(&b) { expr::num("0") } else { Ex::Mul(a.into(), b.into()) }
+            }
+            Ex::Add(a, b) => {
+                let (a, b) = (self.rounded(a), self.rounded(b));
+                if zero(&a) { b } else if zero(&b) { a } else if let Some(b) = opposite(&b) { Ex::Sub(a.into(), b.into()) } else { Ex::Add(a.into(), b.into()) }
+            }
+            e => e.map(&mut |a| self.rounded(a)),
+        }
+    }
+    pub fn forget_unused(&mut self, used: &HashSet<String>) {
+        self.cache.retain(|q, _| used.contains(q));
+    }
+}
+thread_local!(static CONSTANTS: std::cell::RefCell<HashMap<&'static str, Ex>> = std::cell::RefCell::default());
+/// The value of a constant, worked out once.
+pub fn constant(name: &str) -> Option<Ex> {
+    let (name, text) = crate::catalog::constant(name)?;
+    if let Some(e) = CONSTANTS.with(|c| c.borrow().get(name).cloned()) { return Some(e) }
+    let Statement::Expr(e) = expr::parse(text.trim_start_matches('='), &Scope(Default::default(), Default::default())).ok()?.what else { return None };
+    fn inside(e: &Ex) -> Ex {
+        match e { Ex::Sym(s) => constant(s).unwrap_or_else(|| e.clone()), e => e.map(&mut inside) }
+    }
+    let e = inside(&e);
+    let mut q = eval::eval(&e).ok()?;
+    // The unit in which it is known, but not for a formula.
+    if text.starts_with('=') { q.shown = None } else if let Some((_, unit)) = e.literal() && let Ok(u) = eval::eval(&unit) {
+        q.shown = Some(eval::Shown { label: Rc::new(unit), factor: u.v, offset: None });
+    }
+    let v = Ex::Val(Rc::new(q), Rc::new(e));
+    CONSTANTS.with(|c| c.borrow_mut().insert(name, v.clone()));
+    Some(v)
+}
+fn names_in(e: &Ex) -> Vec<String> {
+    match e {
+        Ex::Sym(s) => vec![s.to_string()],
+        e => e.parts().into_iter().flat_map(names_in).collect(),
+    }
+}
+fn unwrap(e: &Ex) -> Ex {
+    match e {
+        Ex::List(l) if l.len() == 1 => l[0].clone(),
+        e => e.map(&mut unwrap),
+    }
+}
+/// The wish for a unit is over once the value is computed.
+fn strip(e: &Ex) -> Ex {
+    match e {
+        Ex::Conv(a, _) => strip(a),
+        e => e.clone(),
+    }
+}
+/// The part behind a minus sign in front.
+fn opposite(e: &Ex) -> Option<Ex> {
+    match e {
+        Ex::Neg(a) => Some((**a).clone()),
+        Ex::Mul(a, b) => Some(Ex::Mul(Rc::new(opposite(a)?), b.clone())),
+        _ => None,
+    }
+}
+fn imaginary(e: &Ex) -> bool {
+    e.any(&|e| *e == sym("i"))
+}
+fn tidy_sum(a: &Ex, b: &Ex) -> Ex {
+    match b { Ex::Neg(b) => Ex::Sub(Rc::new(a.clone()), b.clone()), b => Ex::Add(Rc::new(a.clone()), Rc::new(b.clone())) }
+}
+/// Small repairs of Maxima's order: a + (−b) is a − b, −(a − b) stays.
+fn tidy(e: &Ex, digits: usize) -> Ex {
+    let e = e.map(&mut |a| tidy(a, digits));
+    match &e {
+        Ex::Add(a, b) => match (&**a, &**b) {
+            // The real part first.
+            (a, b) if imaginary(a) && !imaginary(b) => tidy_sum(b, a),
+            (a, Ex::Neg(b)) => Ex::Sub(Rc::new(a.clone()), b.clone()),
+            (Ex::Neg(a), b) => Ex::Sub(Rc::new(b.clone()), a.clone()),
+            _ => e,
+        },
+        // x^(1/3) as a root; powers of e stay powers
+        Ex::Pow(b, x) if **b != sym("e") => match &**x {
+            Ex::Div(one, n) if **one == expr::num("1") && matches!(**n, Ex::Num(_)) => {
+                if **n == expr::num("3") { call("cbrt", vec![(**b).clone()]) } else { call("root", vec![(**n).clone(), (**b).clone()]) }
+            }
+            _ => e,
+        },
+        // 0.76 − 1.08 i, where Maxima has −(1.08 i) + 0.76
+        Ex::Sub(a, b) if imaginary(a) && !imaginary(b) => Ex::Add(Rc::new(Ex::Neg(b.clone())), a.clone()),
+        Ex::Neg(a) => match &**a { Ex::Neg(b) => (**b).clone(), _ => e },
+        _ => e,
+    }
+}
+/// No names at all.
+#[cfg(test)]
+pub fn nobody() -> impl Names {
+    Scope(Rc::new(HashMap::new()), Default::default())
+}
