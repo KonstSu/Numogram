@@ -1,28 +1,24 @@
-# CalcCraft
+# Numogram
 
-A quick calculator sheet for the Mac: the plain input of SpeedCrunch, the recalculation of Mathcad, symbolic
-mathematics by Maxima in the background. Rust and AppKit, about 1.5 MB. Not connected with either of them.
+> *Zones 0 to 9. It counts before you ask.*
+
+A calculator that is also a system of computation. A sheet for the Mac: opens like a pocket calculator, takes plain input, shows it as
+formulas, recalculates what follows, and calls Maxima only when symbols are needed. Rust and AppKit, about 1.3 MB.
+
+[SYNTAX.md](SYNTAX.md): the language. [VISION.md](VISION.md): where it goes, and the first law, speed. The look is after the CCRU; there is no connection with it, nor
+with SpeedCrunch, Mathcad or Maple.
 
 ```sh
 brew install maxima     # only for symbols; numbers and units work without it
-tools/bundle.sh         # target/CalcCraft.app
+tools/bundle.sh         # target/Numogram.app
 cargo test              # needs Maxima
-target/release/calccraft '100 km/h -> m/s' 'diff(x^3, x)'      # the same in the terminal, one argument per line
+target/release/numogram '100 km/h -> m/s' 'd/dx x^3'      # the same in the terminal, one argument per line
 ```
 
-## Input
+## Use
 
-```
-R = 4.7 kΩ                        names; a change recalculates the lines below
-1/(2π R C)                        338.6 Hz: units, prefixes and constants
-100 km/h -> m/s                   conversion, also: 20 °C -> °F, 255 -> hex
-200 - 10%                         180
-f(t) = t^2 + 1                    functions of your own
-* 2                               goes on with the last result (ans)
-x^2 - 3x = 1                      an equation with one unknown is solved
-integrate(exp(-a x^2), x, 0, inf) Maxima asks for the sign of a, below the line
-# a remark
-```
+The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h -> m/s`, `x^2 = 4`, `int(x^2, x = 0..1)` or `int_0^1 x^2 dx`,
+`M = (1, 2; 3, 4)`, `sqrt(8) -> exact`, `# a remark`.
 
 - **The line with the cursor is text, all others are formulas** (menu View). The sign ≔ means that a line gives a name its
   value. Results stand on plates with a bar at the left: beside the input where there is room, else below. A line that
@@ -35,10 +31,8 @@ integrate(exp(-a x^2), x, 0, inf) Maxima asks for the sign of a, below the line
 - **Panel** (⌘\): symbols, forms, constants, units, functions; ⌘1 to ⌘5, search ⌘F. `\alpha` or a letter and ⌃G give Greek.
 - **Constants** are CODATA 2022 and carry their units: `c_0`, `h_P`, `ħ`, `k_B`, `q_e`, `N_A` … A name of your own hides
   the constant.
-- **Matrices**: `[1, 2; 3, 4]`, with `inv`, `det`, `transpose`, `eigenvalues`; `*` and `^` are those of matrices.
 - Return works out the line from any place in it; ⌥↩ splits it.
-- A product without a sign binds more tightly than a fraction bar: `1/2 x` is 1/(2 x). The reading is shown.
-- `log` is decimal, `ln` natural, `log(b, x)` to a base, `root(n, x)` as in SpeedCrunch. Angles are in radians: `sin 30°`.
+- Angles are in radians: `sin 30°`.
 - A unit counts as one only behind a number: `5 V`, but `V` alone is a name. After `C = 100 nF` the text `3 C` means the
   variable, with a note; the long name `coulomb` is always the unit.
 - 95 digits inside, 6 to 50 shown (menu View). Decimals go to Maxima as exact fractions.
@@ -46,7 +40,7 @@ integrate(exp(-a x^2), x, 0, inf) Maxima asks for the sign of a, below the line
   there is no usable closed form.
 - Click a result to copy it, right click for LaTeX.
 - Functions of Maxima that touch files, the system or its own state are not available, nor are its plots.
-- The sheet is saved while you type, in `~/Library/Application Support/local.calccraft`; New Sheet moves the old one to `Sheets` there.
+- The sheet is saved while you type, in `~/Library/Application Support/local.numogram`; New Sheet moves the old one to `Sheets` there.
 
 ## How it is made
 
@@ -60,10 +54,10 @@ integrate(exp(-a x^2), x, 0, inf) Maxima asks for the sign of a, below the line
 | `src/layout.rs`, `ink.rs`, `theme.rs` | formulas as boxes, their drawing, the colours: K-Space (dark) and Paper |
 | `src/app.rs`, `panel.rs`, `bars.rs` | an `NSTextView` with formulas in the place of its text; side panel; status line and list of completions |
 
-Checks of the window (debug build only): `CALCCRAFT_SCRIPT=file` with the commands of `App::step`, `CALCCRAFT_FOLDER` for another
-folder of data. `CALCCRAFT_TIME=1` prints how long the start and each change take.
+Checks of the window (debug build only): `NUMOGRAM_SCRIPT=file` with the commands of `App::step`, `NUMOGRAM_FOLDER` for another
+folder of data. `NUMOGRAM_TIME=1` prints how long the start and each change take.
 
-`CALCCRAFT_CHECKS=file cargo test speedcrunch -- --ignored --nocapture` compares with the checks of SpeedCrunch (GPL, so neither
+`NUMOGRAM_CHECKS=file cargo test speedcrunch -- --ignored --nocapture` compares with the checks of SpeedCrunch (GPL, so neither
 they nor its code are in here): lines of `CHECK_EVAL`, expression, result with tabs between, taken from its `testevaluator.cpp`.
 
 The zone in the status line is the one of the numogram: the digits of the last result, summed to one.

@@ -164,12 +164,13 @@ fn function(name: &str, args: &[Ex]) -> Q {
         }
         ("abs", 1) => Ok(Quantity { v: a[0].v.abs(), ..a[0].clone() }),
         ("sign", 1) => real(one("sign")),
-        ("floor" | "ceil" | "round", 1) => {
+        ("floor" | "ceil" | "round" | "trunc", 1) => {
             // In the unit that was typed: round(5.4 km) is 5 km
             let f = a[0].shown.as_ref().map_or(num::int(1), |s| s.factor.clone());
             let v = num::function(name, &num::div(&a[0].v, &f)).ok_or(No::NotReal)?;
             Ok(Quantity { v: num::mul(&v, &f), ..a[0].clone() })
         }
+        ("frac", 1) => real(one("frac")),
         ("round", 2) => {
             let f = num::power(&num::int(10), &num::int(Some(whole(1)?).filter(|d| d.abs() <= 60).ok_or(No::Wrong("round works with up to 60 digits".into()))?)).unwrap();
             let v = num::function("round", &num::mul(&a[0].v, &f)).unwrap();

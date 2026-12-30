@@ -196,6 +196,30 @@ impl Layout<'_> {
             }
             ("define", 2) => self.lay(&a[0], size).then(self.sign_text("≔", size), size * 0.28).then(self.lay(&a[1], size), size * 0.28),
             ("matrix", _) => self.matrix(a, size),
+            ("exact" | "decimal", 1) => self.lay(&a[0], size).then(self.sign_text("→", size), size * 0.3).then(self.text(n, Style::Unit, size), size * 0.3),
+            ("mod", 2) => self.at_least(&a[0], 3, size).then(self.text("mod", Style::Function, size), size * 0.28).then(self.at_least(&a[1], 3, size), size * 0.28),
+            // f |x = a
+            ("subst", 3) => {
+                let f = self.at_least(&a[0], 2, size);
+                let at = self.lay(&Ex::Eq(Rc::new(a[1].clone()), Rc::new(a[2].clone())), (size * 0.7).max(9.0));
+                let (up, down) = (f.up.max(size * 0.75), f.down.max(size * 0.3) + size * 0.1);
+                let x = f.width + size * 0.14;
+                let mut b = f;
+                let bar = Block { width: size * 0.06, up, down, marks: vec![(0.0, 0.0, Mark::Line(vec![(0.0, -up), (0.0, down)], size * 0.05))] };
+                b.put(bar, x, 0.0);
+                b.put(at, x + size * 0.12, down);
+                b
+            }
+            // ISO 80000-2: lg to 10, lb to 2, log only with its base
+            ("log", 1) => self.applied(self.text("lg", Style::Function, size), &a[0], size),
+            ("log2", 1) => self.applied(self.text("lb", Style::Function, size), &a[0], size),
+            ("log", 2) => {
+                let mut f = self.text("log", Style::Function, size);
+                let base = self.lay(&a[0], (size * 0.7).max(9.0));
+                let w = f.width;
+                f.put(base, w, size * 0.22);
+                self.applied(f, &a[1], size)
+            }
             ("determinant", 1) if matches!(&a[0], Ex::Call(n, _) if &**n == "matrix") => self.text("det", Style::Function, size).then(self.lay(&a[0], size), size * 0.12),
             ("determinant", 1) => self.applied(self.text("det", Style::Function, size), &a[0], size),
             ("invert", 1) => self.lay(&Ex::Pow(Rc::new(a[0].clone()), Rc::new(Ex::Neg(Rc::new(num("1"))))), size),

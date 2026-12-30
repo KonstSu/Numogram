@@ -62,18 +62,18 @@ pub struct Parsed {
 pub const PLAIN: &[&str] = &[
     "sin", "cos", "tan", "cot", "sec", "csc", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "sqrt",
     "cbrt", "root", "exp", "ln", "log", "log2", "abs", "sign", "floor", "ceil", "round", "min", "max", "mod", "gcd", "lcm", "nCr", "nPr",
-    "gamma", "erf",
+    "gamma", "erf", "trunc", "frac",
 ];
 /// Functions that only Maxima answers.
 pub const SYMBOLIC: &[&str] = &[
     "diff", "integrate", "solve", "nsolve", "limit", "sum", "product", "taylor", "factor", "expand", "simplify", "partfrac", "laplace",
-    "ilt", "subst", "dsolve", "matrix", "determinant", "invert",
+    "ilt", "subst", "dsolve", "matrix", "determinant", "invert", "index", "range", "exact", "decimal", "std_p", "var_p",
 ];
 /// Functions of Maxima whose second argument is a name.
 const WITH_NAME: &[&str] = &[
-    "residue", "coeff", "ratcoef", "ratcoeff", "bothcoef", "hipow", "lopow", "powerseries", "tlimit", "antid", "antidiff", "risch", "nusum", "unsum", "ode2", "desolve", "realpart_of",
-    "quotient", "remainder", "divide", "resultant", "bezout", "poly_discriminant", "find_root", "bf_find_root", "newton", "romberg", "quad_qag", "quad_qags", "quad_qagi", "quad_qawc", "quad_qawf",
-    "quad_qawo", "quad_qaws", "fourier", "foursimp", "fourint", "changevar", "specint", "at", "pade", "jacobian", "hessian", "wronskian", "grobner_basis", "eliminate", "linsolve", "algsys", "trigrat_of", "makelist",
+    "residue", "coeff", "ratcoef", "ratcoeff", "bothcoef", "hipow", "lopow", "powerseries", "tlimit", "antid", "antidiff", "risch", "nusum", "unsum", "desolve", "realpart_of",
+    "quotient", "remainder", "divide", "resultant", "bezout", "poly_discriminant", "bf_find_root", "newton", "romberg", "quad_qag", "quad_qags", "quad_qagi", "quad_qawc", "quad_qawf",
+    "quad_qawo", "quad_qaws", "fourier", "foursimp", "fourint", "changevar", "specint", "pade", "jacobian", "hessian", "wronskian", "grobner_basis", "eliminate", "linsolve", "algsys", "trigrat_of", "makelist",
     "mnewton", "to_poly_solve", "ldefint", "lsum", "gosper", "pdiff", "minimize_lp", "facsum", "collectterms", "contrib_ode", "runge1", "rk", "grad", "div", "curl", "laplacian",
 ];
 /// Whether Maxima has to work on this function.
@@ -93,6 +93,15 @@ pub fn canonical(name: &str) -> &str {
         "lb" => "log2",
         "int" | "∫" => "integrate",
         "lim" => "limit",
+        // Names of Maple and Maxima for the same things
+        "subs" | "eval" | "at" => "subst",
+        "fsolve" | "find_root" => "nsolve",
+        "ode2" => "dsolve",
+        "series" => "taylor",
+        "seq" => "makelist",
+        "evalf" | "float" => "decimal",
+        "truncate" => "trunc",
+        "infinity" => "inf",
         "prod" => "product",
         "√" => "sqrt",
         "∑" => "sum",
@@ -119,7 +128,7 @@ pub fn third_is_a_name(function: &str) -> bool {
 }
 /// Whether the second argument names a variable of the function itself.
 pub fn binds(function: &str) -> bool {
-    WITH_NAME.contains(&function) || SYMBOLIC.contains(&function) && !["factor", "expand", "simplify", "matrix", "determinant", "invert"].contains(&function)
+    WITH_NAME.contains(&function) || SYMBOLIC.contains(&function) && !["factor", "expand", "simplify", "matrix", "determinant", "invert", "index", "range", "exact", "decimal", "std_p", "var_p"].contains(&function)
 }
 
 pub trait Names {
@@ -145,7 +154,6 @@ fn lex(s: &str, maxima: bool) -> Result<Vec<Token>, Trouble> {
     let c: Vec<char> = s.chars().collect();
     let (mut i, mut depth, mut space) = (0, 0, false);
     let mut out: Vec<Token> = vec![];
-    let mut open: Vec<char> = vec![];
     let digit = |i: usize| c.get(i).is_some_and(char::is_ascii_digit);
     while i < c.len() {
         let ch = c[i];
@@ -154,7 +162,7 @@ fn lex(s: &str, maxima: bool) -> Result<Vec<Token>, Trouble> {
             i += 1;
             space = true;
             continue;
-        } else if ch.is_ascii_digit() || (ch == '.' && digit(i + 1)) {
+        } else if ch.is_ascii_digit() || (ch == '.' && digit(i + 1) && (i == 0 || c[i - 1] != '.')) {
             let radix = match c.get(i + 1) { Some('x') => 16, Some('b') => 2, Some('o') => 8, _ => 10 };
             if ch == '0' && radix != 10 && !maxima && c.get(i + 2).is_some_and(|d| d.is_digit(radix)) {
                 i += 2;
@@ -167,7 +175,7 @@ fn lex(s: &str, maxima: bool) -> Result<Vec<Token>, Trouble> {
                 loop {
                     if digit(i) {
                         text.push(c[i]);
-                    } else if !point && (c.get(i) == Some(&'.') || (c.get(i) == Some(&',') && depth == 0 && !maxima && digit(i + 1))) {
+                    } else if !point && (c.get(i) == Some(&'.') && c.get(i + 1) != Some(&'.') || (c.get(i) == Some(&',') && depth == 0 && !maxima && digit(i + 1))) {
                         point = true;
                         text.push('.');
                     } else {
@@ -188,7 +196,7 @@ fn lex(s: &str, maxima: bool) -> Result<Vec<Token>, Trouble> {
         } else if ch.is_alphabetic() || ch == '_' || ch == '°' || (maxima && matches!(ch, '%' | '?')) || matches!(ch, 'µ' | '√' | '∞' | '∫' | '∑' | '∏' | '∂' | 'ℓ') {
             i += 1;
             if !matches!(ch, '√' | '∞' | '∫' | '∑' | '∏' | '∂') {
-                while c.get(i).is_some_and(|d| d.is_alphanumeric() && !"²³¹⁰⁴⁵⁶⁷⁸⁹".contains(*d) || *d == '_' || matches!(*d, '∞' | '☉') && c[i - 1] == '_' || (maxima && *d == '%')) { i += 1 }
+                while c.get(i).is_some_and(|d| d.is_alphanumeric() && !"²³¹⁰⁴⁵⁶⁷⁸⁹".contains(*d) || (*d == '_' && !(!maxima && big_sign(&c[start..i]))) || matches!(*d, '∞' | '☉') && c[i - 1] == '_' || (maxima && *d == '%')) { i += 1 }
             }
             let name: String = c[start..i].iter().map(|c| match c { 'μ' => 'µ', '\u{2126}' => 'Ω', c => *c }).collect();
             // Greek mu alone is a name, in front of a unit it is micro: both are written µ here.
@@ -212,18 +220,32 @@ fn lex(s: &str, maxima: bool) -> Result<Vec<Token>, Trouble> {
             let next = c.get(i).copied();
             match ch {
                 '-' | '−' if next == Some('>') => { i += 1; T::Arrow }
+                '.' if next == Some('.') => {
+                    i += 1;
+                    if c.get(i) == Some(&'.') { i += 1 }
+                    T::Op('…')
+                }
+                '…' => T::Op('…'),
+                // Maple and Maxima give a name its value with := or :
+                ':' if !maxima => { i += usize::from(next == Some('=')); T::Op('=') }
+                '≔' => T::Op('='),
+                '|' | '$' | '\'' | '′' if !maxima => T::Op(if ch == '′' { '\'' } else { ch }),
+                '%' if !maxima && constant_of_maxima(&c[i..]) && (space || out.last().is_none_or(|t| matches!(t.t, T::Op(o) if !matches!(o, ')' | ']' | '!' | '%')) || t.t == T::Arrow)) => {
+                    let n = c[i..].iter().take_while(|c| c.is_alphabetic()).count();
+                    i += n;
+                    T::Id(match c[start + 1] { 'p' if n == 2 => "π".into(), 'p' => "φ_g".into(), 'g' => "γ_E".into(), c => c.to_string() })
+                }
                 '→' => T::Arrow,
                 '*' if next == Some('*') => { i += 1; T::Op('^') }
                 '=' if next == Some('=') => { i += 1; T::Op('=') }
                 '×' | '·' | '⋅' | '*' => T::Op('*'),
                 '÷' | '/' => T::Op('/'),
                 '−' | '–' | '-' => T::Op('-'),
-                // Rows of a matrix; elsewhere both separate arguments.
-                ';' if open.last() == Some(&'[') => T::Op(';'),
-                ';' | ',' => T::Op(','),
+                ';' if maxima => T::Op(','),
+                ';' | ',' => T::Op(ch),
                 '□' => return Err(Trouble::Unfinished),
-                '(' | '[' => { depth += 1; open.push(ch); T::Op(ch) }
-                ')' | ']' => { depth -= 1; open.pop(); T::Op(ch) }
+                '(' | '[' | '{' => { depth += 1; T::Op(if ch == '{' { '[' } else { ch }) }
+                ')' | ']' | '}' => { depth -= 1; T::Op(if ch == '}' { ']' } else { ch }) }
                 '+' | '^' | '!' | '%' | '=' => T::Op(ch),
                 '\'' if maxima => continue,
                 _ => return Err(Trouble::Wrong(format!("Unexpected “{ch}”"))),
@@ -232,7 +254,17 @@ fn lex(s: &str, maxima: bool) -> Result<Vec<Token>, Trouble> {
         out.push(Token { t, space });
         space = false;
     }
+    // Lines of Maple and Maxima end with a sign.
+    while !maxima && out.len() > 1 && matches!(out.last().unwrap().t, T::Op(';' | '$')) { out.pop(); }
     Ok(out)
+}
+/// `int_0^1`: the name ends before the limit.
+fn big_sign(c: &[char]) -> bool {
+    ["int", "sum", "prod", "product", "lim", "integrate", "limit"].iter().any(|n| n.chars().eq(c.iter().copied()))
+}
+fn constant_of_maxima(c: &[char]) -> bool {
+    let w: String = c.iter().take_while(|c| c.is_alphanumeric() || **c == '_').collect();
+    ["pi", "e", "i", "phi", "gamma"].contains(&&*w)
 }
 
 struct Parser<'a> {
@@ -244,6 +276,10 @@ struct Parser<'a> {
     doubtful: bool,
     unclosed: bool,
     hidden: Vec<String>,
+    /// Open | signs: the next one closes.
+    bars: usize,
+    /// The function that `dsolve(…, y(x))` looks for, and its variable.
+    unknown: Option<(String, String)>,
 }
 type R = Result<Ex, Trouble>;
 
@@ -255,7 +291,7 @@ impl Names for Nothing {
 
 /// One line of the sheet.
 pub fn parse(s: &str, names: &dyn Names) -> Result<Parsed, Trouble> {
-    let mut p = Parser { t: lex(s, false)?, i: 0, names, maxima: false, bound: vec![], doubtful: false, unclosed: false, hidden: vec![] };
+    let mut p = Parser { t: lex(s, false)?, i: 0, names, maxima: false, bound: vec![], doubtful: false, unclosed: false, hidden: vec![], bars: 0, unknown: None };
     if let Some(T::Op('*' | '/' | '^' | '+' | '!')) = p.t.first().map(|t| &t.t) {
         p.t.insert(0, Token { t: T::Id("ans".into()), space: false });
     }
@@ -273,7 +309,7 @@ pub fn parse(s: &str, names: &dyn Names) -> Result<Parsed, Trouble> {
 }
 /// A result of Maxima; None if it holds something without a place here.
 pub fn parse_maxima(s: &str) -> Option<Ex> {
-    let mut p = Parser { t: lex(s, true).ok()?, i: 0, names: &Nothing, maxima: true, bound: vec![], doubtful: false, unclosed: false, hidden: vec![] };
+    let mut p = Parser { t: lex(s, true).ok()?, i: 0, names: &Nothing, maxima: true, bound: vec![], doubtful: false, unclosed: false, hidden: vec![], bars: 0, unknown: None };
     let e = p.equation().ok()?;
     (p.i == p.t.len() && !p.unclosed).then_some(e)
 }
@@ -332,7 +368,7 @@ impl Parser<'_> {
                 while let Some(p) = self.id(i) {
                     params.push(p.to_string());
                     i += 1;
-                    if self.op(i, ',') { i += 1 } else { break }
+                    if self.op(i, ',') || self.op(i, ';') { i += 1 } else { break }
                 }
                 if !params.is_empty() && self.op(i, ')') && self.op(i + 1, '=') && !builtin(&name) {
                     self.i = i + 2;
@@ -352,6 +388,12 @@ impl Parser<'_> {
                 let to = sym(&**s);
                 self.i += 1;
                 return Ok(Conv(e.into(), to.into()));
+            }
+            // The form of an answer: 1/3 -> exact, x^2 - 1 -> factor
+            if let T::Id(s) = first && ["exact", "decimal", "factor", "expand", "simplify"].contains(&&**s) {
+                let name = s.clone();
+                self.i += 1;
+                return Ok(call(&name, vec![e]));
             }
             let u = self.unit_expression()?;
             e = Conv(e.into(), u.into());
@@ -381,8 +423,13 @@ impl Parser<'_> {
         }
     }
     fn equation(&mut self) -> R {
+        let a = self.ranged()?;
+        if self.eat('=') { Ok(Eq(a.into(), self.ranged()?.into())) } else { Ok(a) }
+    }
+    /// `0..1`
+    fn ranged(&mut self) -> R {
         let a = self.sum()?;
-        if self.eat('=') { Ok(Eq(a.into(), self.sum()?.into())) } else { Ok(a) }
+        if self.eat('…') { Ok(call("range", vec![a, self.sum()?])) } else { Ok(a) }
     }
     fn sum(&mut self) -> R {
         let mut a = self.product()?;
@@ -409,10 +456,16 @@ impl Parser<'_> {
                     self.doubtful |= !self.maxima;
                 }
                 a = Div(a.into(), b.into());
+            } else if self.infix_mod() {
+                self.i += 1;
+                a = call("mod", vec![a, self.unary()?]);
             } else {
                 return Ok(a);
             }
         }
+    }
+    fn infix_mod(&self) -> bool {
+        !self.maxima && self.id(self.i) == Some("mod") && !self.names.variable("mod")
     }
     fn unary(&mut self) -> R {
         if self.eat('-') { return Ok(Neg(self.unary()?.into())) }
@@ -422,10 +475,11 @@ impl Parser<'_> {
     /// Factors side by side, which bind more tightly than a fraction bar.
     fn chain(&mut self, functions: bool) -> R {
         let mut a = self.power()?;
-        while !self.maxima && !self.conversion() {
+        while !self.maxima && !self.conversion() && !self.infix_mod() {
             match self.peek() {
                 Some(T::Id(n)) if functions || !self.is_function(n) => {}
                 Some(T::Op('(' | '[')) => {}
+                Some(T::Op('|')) if self.bars == 0 => {}
                 // k_B 300 K, but not 2 3
                 Some(T::Num(_)) if !matches!(self.t[self.i - 1].t, T::Num(_)) && self.t[self.i].space => {}
                 _ => break,
@@ -480,13 +534,17 @@ impl Parser<'_> {
     }
     /// Names that the function at the cursor uses for itself: `x` in `diff(m x, x)`.
     fn own_names(&self, function: &str) -> Vec<String> {
-        let (mut depth, mut arg, mut i, mut found) = (0, 0, self.i, vec![]);
+        let (mut depth, mut arg, mut i, mut found, mut value) = (0, 0, self.i, vec![], false);
         while let Some(t) = self.t.get(i) {
             match &t.t {
                 T::Op('(' | '[') => depth += 1,
                 T::Op(')' | ']') => { depth -= 1; if depth == 0 { break } }
-                T::Op(',') if depth == 1 => arg += 1,
-                T::Id(n) if arg == 1 || (arg == 2 && third_is_a_name(function)) => found.push(n.clone()),
+                T::Op(',' | ';') if depth == 1 => { arg += 1; value = false }
+                // Behind x = and x -> stand values.
+                T::Op('=' | '…' | '$') | T::Arrow => value = true,
+                T::Id(_) if value => {}
+                T::Id(n) if function == "subst" && arg == 0 && self.op(i + 1, '=') => found.push(n.clone()),
+                T::Id(n) if (function == "diff" && arg > 1) || arg == 1 || (arg == 2 && third_is_a_name(function)) => found.push(n.clone()),
                 _ => {}
             }
             i += 1;
@@ -503,12 +561,30 @@ impl Parser<'_> {
                 if self.maxima { Ok(e) } else { self.units_after(e) }
             }
             T::Op('(') => {
-                let e = self.equation()?;
-                self.close(')')?;
-                Ok(e)
+                if self.maxima {
+                    let e = self.equation()?;
+                    self.close(')')?;
+                    return Ok(e);
+                }
+                let bars = std::mem::take(&mut self.bars);
+                let e = self.list(')');
+                self.bars = bars;
+                e
             }
             T::Op('[') => {
-                self.list()
+                let bars = std::mem::take(&mut self.bars);
+                let e = self.list(']');
+                self.bars = bars;
+                e
+            }
+            T::Op('|') => {
+                self.bars += 1;
+                let e = self.equation();
+                self.bars -= 1;
+                let e = e?;
+                // Never closed by itself: -5 | 3 is a bitwise or elsewhere, not a product.
+                if !self.eat('|') { return Err(if self.i == self.t.len() { Trouble::Unfinished } else { Trouble::Wrong("“|” is missing".into()) }) }
+                Ok(call("abs", vec![e]))
             }
             T::Id(n) if self.maxima => {
                 if self.eat('(') {
@@ -530,7 +606,21 @@ impl Parser<'_> {
                 })
             }
             T::Id(n) => {
-                if self.is_function(&n) || (self.is('(') && self.names.external(&n) && !self.names.variable(&n) && !self.bound.contains(&n)) { return self.function(&n) }
+                if let Some((y, x)) = self.unknown.clone() && y == n {
+                    let mut times = 0;
+                    while self.eat('\'') { times += 1 }
+                    if self.is('(') && self.id(self.i + 1) == Some(&x) && self.op(self.i + 2, ')') { self.i += 3 }
+                    return Ok(match times { 0 => sym(y), 1 => call("diff", vec![sym(y), sym(x)]), n => call("diff", vec![sym(y), sym(x), num(n.to_string())]) });
+                }
+                if self.is('\'') { return Err(Trouble::Wrong(format!("{n}' works in dsolve({n}' = …, {n}(x)); else write diff"))) }
+                if let Some(e) = self.derivative(&n)? { return Ok(e) }
+                if self.is('[') && !self.t[self.i].space && self.names.variable(&n) {
+                    self.i += 1;
+                    let mut a = vec![sym(n)];
+                    a.extend(self.arguments(']')?);
+                    return Ok(call("index", a));
+                }
+                if self.is_function(&n) || (self.is('(') && self.names.external(canonical(&n)) && !self.names.variable(&n) && !self.bound.contains(&n)) { return self.function(&n) }
                 if self.is('(') && !self.names.variable(&n) && !self.bound.iter().any(|b| *b == n) && n.chars().count() > 1 && !["pi", "ans"].contains(&&*n) {
                     return Err(Trouble::Wrong(format!("Unknown function {n}")));
                 }
@@ -540,23 +630,30 @@ impl Parser<'_> {
             T::Arrow => Err(Trouble::Wrong("A value is missing before the conversion".into())),
         }
     }
-    /// `[a, b]` is a list, `[a, b; c, d]` a matrix.
-    fn list(&mut self) -> R {
+    /// `(a, b)` is a list, `(a, b; c, d)` a matrix, `(1..5)` counts; square brackets do the same.
+    fn list(&mut self, end: char) -> R {
         let (mut rows, mut row) = (vec![], vec![]);
-        if self.eat(']') { return Ok(List(row)) }
+        if end == ']' && self.eat(']') { return Ok(List(row)) }
+        let mut commas = end == ']';
         loop {
             row.push(self.equation()?);
-            if self.eat(',') { continue }
+            if self.eat(',') { commas = true; continue }
             if self.eat(';') {
                 rows.push(std::mem::take(&mut row));
                 // [1, 2;] is a matrix of one row
-                if self.is(']') { break }
+                if self.is(end) { break }
                 continue;
             }
             break;
         }
-        self.close(']')?;
-        if rows.is_empty() { return Ok(List(row)) }
+        self.close(end)?;
+        if rows.is_empty() {
+            if let [Call(n, r)] = &row[..] && &**n == "range" && let [Num(a), Num(b)] = &r[..] && let (Ok(a), Ok(b)) = (a.parse::<i64>(), b.parse::<i64>()) {
+                if b - a > 10_000 { return Err(Trouble::Wrong("This list is too long".into())) }
+                return Ok(List((a..=b).map(|n| num(n.to_string())).collect()));
+            }
+            return Ok(if commas { List(row) } else { row.pop().unwrap() });
+        }
         if !row.is_empty() { rows.push(row) }
         if rows.iter().any(|r| r.len() != rows[0].len()) { return Err(Trouble::Wrong("The rows of this matrix differ in length".into())) }
         Ok(call("matrix", rows.into_iter().map(List).collect()))
@@ -564,16 +661,151 @@ impl Parser<'_> {
     fn arguments(&mut self, end: char) -> Result<Vec<Ex>, Trouble> {
         let mut a = vec![];
         if self.eat(end) { return Ok(a) }
+        let bars = std::mem::take(&mut self.bars);
+        // det(1, 2; 3, 4): both signs together make a matrix, alone each separates arguments.
+        let (mut rows, mut commas) = (vec![], 0);
         loop {
-            a.push(self.equation()?);
-            if !self.eat(',') { break }
+            let mut e = self.equation()?;
+            // limit(f, x -> 0), diff(f, x$2)
+            if !self.maxima && self.peek() == Some(&T::Arrow) && matches!(e, Sym(_)) {
+                self.i += 1;
+                e = Eq(e.into(), self.sum()?.into());
+            } else if self.eat('$') {
+                e = call("times", vec![e, self.primary()?]);
+            }
+            a.push(e);
+            if self.eat(',') { commas += 1 } else if self.eat(';') { rows.push(a.len()) } else { break }
         }
+        self.bars = bars;
         self.close(end)?;
+        if commas > 0 && !rows.is_empty() {
+            rows.push(a.len());
+            let mut from = 0;
+            let rows: Vec<Ex> = rows.into_iter().map(|to| { let r = List(a[from..to].to_vec()); from = to; r }).collect();
+            if rows.iter().any(|r| r.parts().len() != rows[0].parts().len()) { return Err(Trouble::Wrong("The rows of this matrix differ in length".into())) }
+            return Ok(vec![call("matrix", rows)]);
+        }
         Ok(a)
+    }
+    /// `d/dx f` and `d^2/dx^2 f`; reaches as far as a product.
+    fn derivative(&mut self, n: &str) -> Result<Option<Ex>, Trouble> {
+        if n != "d" || self.names.variable("d") { return Ok(None) }
+        let power = |at: usize| match self.t.get(at + 1).map(|t| &t.t) { Some(T::Num(n)) if self.op(at, '^') => Some(n.clone()), _ => None };
+        let times = power(self.i);
+        let at = self.i + if times.is_some() { 2 } else { 0 };
+        if !self.op(at, '/') { return Ok(None) }
+        let Some(x) = self.id(at + 1).and_then(|x| x.strip_prefix('d')).filter(|x| !x.is_empty() && !self.names.variable(&format!("d{x}"))).map(str::to_string) else { return Ok(None) };
+        if power(at + 2) != times { return Ok(None) }
+        self.i = at + 2 + if times.is_some() { 2 } else { 0 };
+        if self.i == self.t.len() { return Err(Trouble::Unfinished) }
+        self.bound.push(x.clone());
+        let f = self.product();
+        self.bound.pop();
+        let mut a = vec![f?, sym(x)];
+        if let Some(n) = times { a.push(num(n)) }
+        Ok(Some(call("diff", a)))
+    }
+    /// Where `dx` stands that ends an integral without brackets around its arguments.
+    fn differential(&self) -> Option<(usize, usize, String)> {
+        let mut depth = 0;
+        for i in self.i..self.t.len() {
+            match &self.t[i].t {
+                T::Op('(' | '[') => depth += 1,
+                T::Op(')' | ']') => { depth -= 1; if depth < 0 { return None } }
+                T::Op(',') if depth == 0 => return None,
+                T::Id(d) if depth == 0 && i > self.i => {
+                    if d == "d" && let Some(x) = self.id(i + 1) { return Some((i, i + 2, x.into())) }
+                    if let Some(x) = d.strip_prefix('d') && !x.is_empty() && !units::known(d) && !self.names.variable(d) && !builtin(d) && !self.op(i - 1, '/') { return Some((i, i + 1, x.into())) }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    /// A limit behind _ or ^: a number, a name, or more in brackets.
+    fn small(&mut self) -> R {
+        if self.eat('-') { return Ok(Neg(self.small()?.into())) }
+        self.primary()
+    }
+    /// `int_0^1 f dx`, `sum_(k=1)^n f`, `lim_(x->0) f`
+    fn as_on_paper(&mut self, name: &str) -> Result<Option<Ex>, Trouble> {
+        let low = self.op(self.i, '_') || self.id(self.i).is_some_and(|n| n.starts_with('_'));
+        if self.maxima || !["integrate", "sum", "product", "limit"].contains(&name) || !(low || name == "integrate" && self.differential().is_some()) { return Ok(None) }
+        let mut a = vec![];
+        let mut x = None;
+        if low {
+            // The sign and its limit are one name for the lexer: _0 behind ∫
+            if let Some(n) = self.id(self.i).map(|n| n[1..].to_string()) {
+                if n.is_empty() { self.i += 1 } else { self.t[self.i].t = if n.starts_with(|c: char| c.is_ascii_digit()) { T::Num(n) } else { T::Id(n) } }
+            } else {
+                self.i += 1;
+            }
+            if name == "limit" {
+                if !self.eat('(') { return Err(Trouble::Wrong("Write lim_(x->a) f".into())) }
+                let Some(n) = self.id(self.i).map(str::to_string) else { return Err(Trouble::Unfinished) };
+                self.i += 1;
+                if self.peek() != Some(&T::Arrow) && !self.is('=') { return Err(Trouble::Unfinished) }
+                self.i += 1;
+                // 0+ and 0-: from one side
+                let close = (self.i..self.t.len()).scan(0, |d, i| { if self.op(i, '(') { *d += 1 } if self.op(i, ')') { *d -= 1 } Some((i, *d)) }).find(|x| x.1 < 0).map(|x| x.0).ok_or(Trouble::Unfinished)?;
+                let side = if self.op(close - 1, '+') { Some("right") } else if self.op(close - 1, '-') { Some("left") } else { None };
+                if side.is_some() { self.t.remove(close - 1); }
+                a.push(self.sum()?);
+                self.close(')')?;
+                a.extend(side.map(sym));
+                x = Some(n);
+            } else {
+                match self.small()? {
+                    Eq(n, from) if name != "integrate" && matches!(*n, Sym(_)) => { let Sym(n) = &*n else { unreachable!() }; x = Some(n.to_string()); a.push((*from).clone()) }
+                    from if name == "integrate" => a.push(from),
+                    _ => return Err(Trouble::Wrong(format!("Write {}_(k=1)^n f", if name == "sum" { "sum" } else { "prod" }))),
+                }
+                if !self.eat('^') { return Err(if self.i == self.t.len() { Trouble::Unfinished } else { Trouble::Wrong("The upper limit is missing: ^".into()) }) }
+                a.push(self.small()?);
+            }
+        }
+        if self.i == self.t.len() { return Err(Trouble::Unfinished) }
+        let body = if name == "integrate" {
+            let Some((at, next, n)) = self.differential() else { return Err(if self.i == self.t.len() { Trouble::Unfinished } else { Trouble::Wrong("dx is missing at the end".into()) }) };
+            let rest = self.t.split_off(at);
+            self.bound.push(n.clone());
+            let body = self.equation();
+            self.bound.pop();
+            if body.is_ok() && self.i < at { return Err(Trouble::Wrong("Something is wrong before the dx".into())) }
+            self.t.extend(rest);
+            self.i = next;
+            x = Some(n);
+            body?
+        } else {
+            self.bound.extend(x.clone());
+            let body = self.product();
+            self.bound.pop();
+            body?
+        };
+        let mut all = vec![body, sym(x.unwrap())];
+        all.extend(a);
+        Ok(Some(call(name, all)))
+    }
+    /// `dsolve(…, y(x))`: y and x, seen before the equation is read.
+    fn look_for(&self) -> Option<(String, String)> {
+        let mut depth = 0;
+        for i in self.i..self.t.len() {
+            match &self.t[i].t {
+                T::Op('(' | '[') => depth += 1,
+                T::Op(')' | ']') => { depth -= 1; if depth == 0 { return None } }
+                T::Op(',') if depth == 1 => {
+                    let y = self.id(i + 1)?.to_string();
+                    return Some((y, self.id(if self.op(i + 2, '(') || self.op(i + 2, ',') { i + 3 } else { return None })?.to_string()));
+                }
+                _ => {}
+            }
+        }
+        None
     }
     fn function(&mut self, n: &str) -> R {
         let own = self.names.function(n);
         let name = if own { n } else { canonical(n) }.to_string();
+        if !own && let Some(e) = self.as_on_paper(&name)? { return Ok(e) }
         // sin^2 x
         let raised = if self.is('^') { self.i += 1; Some(self.raised()?) } else { None };
         if raised.as_ref().is_some_and(|r| matches!(r, Neg(_))) {
@@ -582,8 +814,12 @@ impl Parser<'_> {
         let args = if self.is('(') {
             let before = self.bound.len();
             if binds(&name) { let new = self.own_names(&name); self.bound.extend(new) }
+            let outer = self.unknown.clone();
+            if !own && name == "dsolve" { self.unknown = self.look_for() }
             self.i += 1;
-            let a = self.arguments(')');
+            let mut a = self.arguments(')');
+            if !own && name == "dsolve" && let (Ok(a), Some((_, x))) = (&mut a, &self.unknown) && a.len() == 2 { a.push(sym(x.as_str())) }
+            self.unknown = outer;
             self.bound.truncate(before);
             a?
         } else if self.i == self.t.len() {
@@ -591,34 +827,99 @@ impl Parser<'_> {
         } else {
             if name == "sqrt" { vec![self.power()?] } else { vec![self.chain(false)?] }
         };
-        let mut args = args;
+        let mut args = if own { args } else { ordered(&name, args)? };
         let (least, form) = match &*name {
-            "integrate" => (2, "integrate(f, x)"),
+            "integrate" => (2, "int(f, x)"),
             "diff" => (2, "diff(f, x)"),
-            "limit" => (3, "limit(f, x, a)"),
-            "sum" => (4, "sum(f, k, from, to)"),
-            "product" => (4, "product(f, k, from, to)"),
-            "taylor" => (4, "taylor(f, x, a, n)"),
+            "limit" => (3, "limit(f, x = a)"),
+            "sum" => (4, "sum(f, k = 1..n)"),
+            "product" => (4, "product(f, k = 1..n)"),
+            "taylor" => (4, "taylor(f, x = a, n)"),
+            "nsolve" => (4, "nsolve(equation, x = a..b)"),
+            "subst" => (3, "subs(x = a, f)"),
             _ => (0, ""),
         };
         if !own && args.len() < least {
             // integrate(sin(x)): only one name can be meant
-            let free = args[0].free();
+            let Some(first) = args.first() else { return Err(Trouble::Unfinished) };
+            let free = first.free();
             match free.iter().next() {
                 Some(x) if least == 2 && free.len() == 1 => { let x = sym(&**x); args.push(x) }
                 _ if self.unclosed && self.i == self.t.len() => return Err(Trouble::Unfinished),
                 _ => return Err(Trouble::Wrong(format!("Write {form}"))),
             }
         }
+        if name == "diff" && !own && args.len() > 2 && args[2..].iter().any(|a| !matches!(a, Num(_))) {
+            // diff(f, x, y), diff(f, x$2, y): one after the other
+            let mut e = args[0].clone();
+            let mut i = 1;
+            while i < args.len() {
+                let n = args.get(i + 1).filter(|n| matches!(n, Num(_)));
+                i += if n.is_some() { 2 } else { 1 };
+                let at = i - if n.is_some() { 2 } else { 1 };
+                e = call("diff", [Some(&e), args.get(at), n].into_iter().flatten().cloned().collect());
+            }
+            return Ok(e);
+        }
         let e = Call(name.as_str().into(), args);
         Ok(match raised { Some(r) => Pow(e.into(), r.into()), None => e })
     }
+}
+
+/// Brings the ways of Maple into the one order used inside: f, x, a, b.
+fn ordered(name: &str, a: Vec<Ex>) -> Result<Vec<Ex>, Trouble> {
+    let mut out: Vec<Ex> = vec![];
+    match name {
+        "integrate" | "sum" | "product" | "makelist" | "nsolve" | "limit" | "taylor" => {
+            for (i, e) in a.into_iter().enumerate() {
+                match e {
+                    Eq(x, r) if i > 0 => {
+                        out.push((*x).clone());
+                        match &*r { Call(n, l) if &**n == "range" => out.extend(l.iter().cloned()), r => out.push(r.clone()) }
+                    }
+                    Call(n, l) if i > 0 && &*n == "range" => out.extend(l),
+                    e => out.push(e),
+                }
+            }
+            // A name that is e or i outside is a plain name here.
+            let taken = match out.get(1) { Some(Sym(s)) if ["i", "e"].contains(&&**s) => Some(s.clone()), _ => None };
+            if let Some(s) = taken {
+                fn put(e: &Ex, from: &str, to: &Ex) -> Ex { match e { Sym(s) if &**s == from => to.clone(), e => e.map(&mut |e| put(e, from, to)) } }
+                let to = sym(if &*s == "i" { "𝑖" } else { "𝑒" });
+                for e in &mut out[..2] { *e = put(e, &s, &to) }
+            }
+        }
+        "diff" => for e in a { match e { Call(n, l) if &*n == "times" => out.extend(l), e => out.push(e) } },
+        "subst" => {
+            // subs(x = 3, f), eval(f, x = 3), eval(f, (x = 1, y = 2))
+            let pairs = |e: &Ex| -> Option<Vec<(Ex, Ex)>> {
+                let one = |e: &Ex| match e { Eq(x, v) if matches!(**x, Sym(_)) => Some(((**x).clone(), (**v).clone())), _ => None };
+                match e { List(l) => l.iter().map(one).collect(), e => one(e).map(|p| vec![p]) }
+            };
+            if let [first, second] = &a[..] {
+                let Some((f, p)) = pairs(first).map(|p| (second, p)).or_else(|| pairs(second).map(|p| (first, p))) else { return Err(Trouble::Wrong("Write subs(x = a, f)".into())) };
+                let mut e = f.clone();
+                let last = p.len().saturating_sub(1);
+                for (i, (x, v)) in p.into_iter().enumerate() { if i < last { e = call("subst", vec![e, x, v]) } else { return Ok(vec![e, x, v]) } }
+                return Err(Trouble::Wrong("Write subs(x = a, f)".into()));
+            }
+            // Maxima has it the other way round: subst(3, x, x^2)
+            let turned = matches!(&a[..], [v, Sym(x), f] if !v.free().contains(x) && f.free().contains(x));
+            out = a;
+            if turned { out.swap(0, 2) }
+        }
+        // mean(1, 2, 3) as well as mean((1, 2, 3))
+        "mean" | "median" | "std" | "var" | "std_p" | "var_p" if a.len() > 1 => out.push(List(a)),
+        _ => out = a,
+    }
+    Ok(out)
 }
 
 fn from_maxima(n: &str, a: Vec<Ex>) -> Ex {
     let name = match n {
         "log" => "ln",
         "ceiling" => "ceil",
+        "truncate" => "trunc",
         "signum" => "sign",
         "binomial" => "nCr",
         "gamma_incomplete" => "Γ",
@@ -772,6 +1073,12 @@ impl Ex {
                     ("sign", 1) => format!("signum({all})"),
                     ("nCr", 2) => format!("binomial({all})"),
                     ("nPr", 2) => format!("({}!/({}-{})!)", a[0], a[0], a[1]),
+                    ("trunc", 1) => format!("truncate({all})"),
+                    ("frac", 1) => format!("(({all})-truncate({all}))"),
+                    ("std" | "var", 1) => format!("{n}1({all})"),
+                    ("std_p" | "var_p", 1) => format!("{}({all})", &n[..3]),
+                    ("exact", 1) => format!("cc_simp({all})"),
+                    ("decimal", 1) => format!("float({all})"),
                     ("integrate", 4) => format!("cc_int({all})"),
                     ("integrate", 2) => format!("cc_tidy(integrate({all}))"),
                     ("solve", _) => format!("cc_solve({all})"),
@@ -853,6 +1160,8 @@ impl Ex {
             Conv(a, b) => format!("{} -> {}", a.text(), b.text()),
             // How a value and its unit travel to the screen.
             Call(n, l) if &**n == "quantity" => format!("{} {}", l[0].text(), l[1].text()),
+            Call(n, l) if &**n == "range" && l.len() == 2 => format!("{}..{}", p(&l[0], 1), p(&l[1], 1)),
+            Call(n, l) if &**n == "index" && l.len() > 1 => format!("{}[{}]", l[0].text(), l[1..].iter().map(|e| e.text()).collect::<Vec<_>>().join(", ")),
             Call(n, l) if &**n == "matrix" => {
                 let row = |r: &Ex| r.parts().iter().map(|e| e.text()).collect::<Vec<_>>().join(", ");
                 format!("[{}{}]", l.iter().map(row).collect::<Vec<_>>().join("; "), if l.len() == 1 { ";" } else { "" })

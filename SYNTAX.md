@@ -1,0 +1,138 @@
+# The language of Numogram
+
+One language for the calculator and for symbolic mathematics. When sources disagree, the first of these decides:
+
+1. **Paper.** What a mathematician writes: `2π R C`, `sin 30°`, `|x|`, `int_0^1 x^2 dx`. Names follow ISO 80000-2: `ln`, `lg`, `lb`.
+2. **A pocket calculator.** The habits of SpeedCrunch: `=` gives a value, `ans`, `200 - 10%`, a line may stay unfinished.
+3. **Maple.** The names and order of everything symbolic: `int`, `diff(f, x$2)`, `sum(f, k = 1..n)`, `subs(x = 3, f)`.
+4. **Haskell.** Brackets only where they mean something: `sin x`, `(1, 2, 3)`, `(1..5)`.
+5. **Maxima.** All its functions can be called by their own names. Its other habits are read and mean the same as ours.
+
+Every example below is run by `cargo test`; behind `→` stands the answer (`≈` its value as a number).
+
+## Numbers and names
+
+```numogram
+2 + 2*2                 → 6
+0.1 + 0.2               → 0.3
+200 - 10%               → 180
+R = 4.7 kΩ              → 4.7 kΩ
+C = 100 nF              → 100 nF
+1/(2π R C)              → 338.627538493 Hz
+* 2                     → 677.255076987 Hz
+f(t) = t^2 + 1          →
+f(3)                    → 10
+2^10                    → 1024
+7 mod 3                 → 1
+|3 - |5||               → 2
+```
+
+`x = 4` gives a value. An equation that is not of this form is solved: `x^2 = 4`. `:=`, `:` and `≔` also give a value.
+
+A product without a sign binds more tightly than a bar: `1/2 x` is 1/(2 x), and the program says so.
+
+## Units and constants
+
+```numogram
+100 km/h -> m/s         → 27.7777777778 m/s
+20 °C -> °F             → 68 °F
+h_P c_0/(500 nm) -> eV  → 2.47968396866 eV
+sin 30°                 → 0.5
+3 V + 2 A               → ! Cannot add V and A
+```
+
+A unit is one only behind a number: `5 V`. `V` alone is a name.
+
+## The arrow: in which form?
+
+`->` never changes what an answer is, only how it looks: a unit, `hex` `bin` `oct`, or one of the forms below. Numbers are decimal,
+symbols exact, unless the arrow says otherwise.
+
+```numogram
+1/3                     → 0.333333333333
+1/3 -> exact            → 1/3  ≈ 0.333333333333
+sqrt(8) -> exact        → 2*sqrt(2)  ≈ 2.82842712475
+sin(π/3) -> exact       → sqrt(3)/2  ≈ 0.866025403784
+int(x^2, x = 0..1) -> decimal → 0.333333333333
+x^2 - 1 -> factor       → (x - 1)*(x + 1)
+(p + q)^2 -> expand     → q^2 + 2*p*q + p^2
+255 -> hex              → 0xFF
+```
+
+## Analysis
+
+Two ways of writing, one meaning. The first is easier to type, the second is the one of paper.
+
+```numogram
+int(x sin(x), x)        → sin(x) - x*cos(x)
+int x sin(x) dx         → sin(x) - x*cos(x)
+int(x^2, x = 0..1)      → 1/3  ≈ 0.333333333333
+int_0^1 x^2 dx          → 1/3  ≈ 0.333333333333
+sum(1/k^2, k = 1..inf)  → π^2/6  ≈ 1.64493406685
+sum_(k=1)^inf 1/k^2     → π^2/6  ≈ 1.64493406685
+limit(sin(x)/x, x = 0)  → 1
+lim_(x->0) sin(x)/x     → 1
+lim_(x->0+) 1/x         → ∞
+diff(sin(x), x)         → cos(x)
+diff(x^5, x$2)          → 20*x^3
+diff(x^2 y^3, x, y)     → 6*x*y^2
+d/dx sin(x)             → cos(x)
+d^2/dx^2 x^5            → 20*x^3
+taylor(sin(x), x = 0, 5) → x - x^3/6 + x^5/120
+subs(x = 3, x^2 + 1)    → 10
+```
+
+How far a sign reaches: `int` as far as its `dx`; `sum_`, `prod_`, `lim_` and `d/dx` as far as the product, so
+`d/dx sin(x) + 1` is (d/dx sin x) + 1. The formula on the sheet shows how a line was read.
+
+In `taylor` the number is the highest power. Maple counts the order of the rest, one more.
+
+## Equations
+
+The solutions are counted from 1: `s_1` or `s[1]`.
+
+```numogram
+s = solve(x^2 = 4, x)   → [x = -2, x = 2]
+s_2 + 1                 → 3
+solve((a + b = 3, a - b = 1), (a, b)) → [a = 2, b = 1]
+nsolve(cos(u) = u, u = 0..1) → [u = 0.739085133215]  (Numeric result)
+dsolve(y'' + y = 0, y(t)) → y = k1*sin(t) + k2*cos(t)
+```
+
+## Lists and matrices
+
+Round brackets do; `,` separates, `;` begins a row. Square ones are read as well.
+
+```numogram
+M = (1, 2; 3, 4)        → [1, 2; 3, 4]
+M (1; 2)                → [5; 11]
+M[1, 2]                 → 2
+det(M)                  → -2
+inv(M)                  → [-2, 1; 3/2, -1/2]  ≈ [-2, 1; 1.5, -0.5]
+(1..5)                  → [1, 2, 3, 4, 5]
+mean(1, 2, 3)           → 2
+std(1, 2, 3)            → 1
+std_p(1, 2, 3)          → sqrt(2)/sqrt(3)  ≈ 0.816496580928
+```
+
+`std` and `var` are those of a sample (n − 1), `std_p` and `var_p` those of all (n). Maxima means the latter by `std`.
+
+## Read as well
+
+```numogram
+%pi                     → 3.14159265359
+%e^2                    → 7.38905609893
+b := 5                  → 5
+g(x) := x^2             →
+g(b)                    → 25
+integrate(z^2, z, 0, 1) → 1/3  ≈ 0.333333333333
+subst(3, z, z^2)        → 9
+find_root(cos(z) = z, z, 0, 1) → [z = 0.739085133215]  (Numeric result)
+expand((p + q)^2);      → q^2 + 2*p*q + p^2
+```
+
+Where a name means different things to Maxima and to a calculator, the calculator wins: `trunc(-2.5)` is −2, `log` is decimal.
+
+## Not there yet
+
+Functions without a name (`x -> x^2`), `map`, `where`, conditions, comparisons, plots. See [VISION.md](VISION.md).

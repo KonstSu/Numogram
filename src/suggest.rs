@@ -72,8 +72,10 @@ pub fn find(word: &str, after_number: bool, own_names: &[String], functions: &[F
         }
     }
     for f in functions {
-        if let Some(r) = fits(&f.name) {
-            let maxima = f.group != "CalcCraft";
+        // integrate is found, too: it is called int here
+        let other = crate::expr::canonical(&f.name);
+        if let Some(r) = fits(&f.name).or_else(|| if other != f.name { fits(other) } else { None }) {
+            let maxima = f.group != "Numogram";
             add(if maxima { 5 } else { 1 } + r, with_places(&f.call), f.call.clone(), &f.about, if maxima { "maxima" } else { "function" });
         }
     }
@@ -127,7 +129,7 @@ mod tests {
     fn finds() {
         let first = |w: &str, n: bool| find(w, n, &["integral_of_mine".into()], &catalog::own()).first().map(|s| s.insert.clone()).unwrap_or_default();
         assert_eq!(first("inte", false), "integral_of_mine");
-        assert_eq!(first("integrat", false), "integrate(□, x)");
+        assert_eq!(first("integrat", false), "int(□, x)");
         assert_eq!(first("\\al", false), "α");
         assert_eq!(first("\\Om", false), "Ω");
         assert_eq!(first("boltz", false), "k_B");

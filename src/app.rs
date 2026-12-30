@@ -27,7 +27,7 @@ use std::{
 const GUTTER: f64 = 52.0;
 const RIGHT: f64 = 22.0;
 const TOP: f64 = 16.0;
-const EXAMPLES: &str = "## Low-pass filter\nR_1 = 4.7 kΩ\nC = 100 nF\nf_0 = 1/(2π R_1 C)   # the corner\n\n## Light\nλ = 532 nm\nE = h_P c_0/λ -> eV\n\n## Symbols, by Maxima\nintegrate(x^2 sin(x), x)\nsum(1/k^2, k, 1, inf)\nx^2 - 3x = 1\nM = [1, 2; 3, 4]\ninv(M)\n";
+const EXAMPLES: &str = "## Low-pass filter\nR_1 = 4.7 kΩ\nC = 100 nF\nf_0 = 1/(2π R_1 C)   # the corner\n\n## Light\nλ = 532 nm\nE = h_P c_0/λ -> eV\n\n## Symbols, by Maxima\nint(x^2 sin(x), x)\nsum_(k=1)^inf 1/k^2\nx^2 - 3x = 1\nM = (1, 2; 3, 4)\ninv(M)\n";
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -144,6 +144,10 @@ define_class!(
             // A plain click on a formula: the cursor goes to about the same part of the text.
             if let Some(at) = place && selection(self).length == 0 { self.setSelectedRange(NSRange::new(at, 0)) }
         }
+        #[unsafe(method_id(readablePasteboardTypes))]
+        fn readable(&self) -> Retained<NSArray<NSString>> { NSArray::from_slice(&[unsafe { NSPasteboardTypeString }]) }
+        #[unsafe(method_id(writablePasteboardTypes))]
+        fn writable(&self) -> Retained<NSArray<NSString>> { NSArray::from_slice(&[unsafe { NSPasteboardTypeString }]) }
         #[unsafe(method_id(menuForEvent:))]
         fn menu_for_event(&self, e: &NSEvent) -> Option<Retained<NSMenu>> {
             match self.result_menu(e) {
@@ -1032,7 +1036,7 @@ impl App {
     }
     fn suggest(&self) {
         let v = self.view();
-        let Some((window, list)) = self.list.get() else { return };
+        let (window, list) = self.list.get_or_init(|| bars::list(v.mtm()));
         let before = self.before_cursor();
         let Some((_, word, number)) = suggest::word(&before).filter(|_| selection(v).length == 0) else { return self.hide_list() };
         let own: Vec<String> = self.shown.borrow().iter().filter_map(|s| s.row.defines.clone()).collect();
@@ -1086,8 +1090,8 @@ impl App {
     fn hint(&self) {
         let Some(s) = self.status.get() else { return };
         let call = suggest::inside_call(&self.before_cursor()).and_then(|(name, arg)| {
-            let name = crate::expr::canonical(&name).to_string();
-            self.functions.borrow().iter().find(|f| f.name == name || (name == "determinant" && f.name == "det")).map(|f| (f.call.clone(), f.about.clone(), arg))
+            let same = |f: &&Function| f.name == name || crate::expr::canonical(&f.name) == crate::expr::canonical(&name);
+            self.functions.borrow().iter().find(|f| f.name == name).or(self.functions.borrow().iter().find(same)).map(|f| (f.call.clone(), f.about.clone(), arg))
         });
         *objc2::DefinedClass::ivars(&**s).call.borrow_mut() = call;
         s.setNeedsDisplay(true);
@@ -1113,7 +1117,7 @@ impl App {
         true
     }
     fn fill_panel(&self) {
-        if !self.settings.borrow().panel { return }
+        if !self.settings.borrow().panel || !self.drawn.get() { return }
         let Some((side, keys, _)) = self.side.get() else { return };
         let tab = self.settings.borrow().tab;
         objc2::DefinedClass::ivars(&**side).tab.set(tab);
@@ -1174,7 +1178,7 @@ impl App {
                 let Some(a) = app() else { return };
                 a.sheet.borrow_mut().external = Rc::new(all.iter().map(|f| (f.name.clone(), f.package.clone())).collect());
                 let own = catalog::own();
-                let more = all.into_iter().filter(|f| !own.iter().any(|o| o.name == f.name) && !["determinant", "invert"].contains(&&*f.name));
+                let more = all.into_iter().filter(|f| !own.iter().any(|o| crate::expr::canonical(&o.name) == crate::expr::canonical(&f.name)));
                 *a.functions.borrow_mut() = own.iter().cloned().chain(more).collect();
                 a.refresh();
                 a.fill_panel();
@@ -1280,9 +1284,9 @@ fn colours(line: &str, t: &Theme) -> Vec<(usize, usize, Rgb)> {
     out
 }
 
-/// With CALCCRAFT_TIME set, says how long things take.
+/// With NUMOGRAM_TIME set, says how long things take.
 fn time(what: &str, since: Instant) {
-    if std::env::var_os("CALCCRAFT_TIME").is_some() { eprintln!("{what}: {:.1} ms", since.elapsed().as_secs_f64() * 1000.0) }
+    if std::env::var_os("NUMOGRAM_TIME").is_some() { eprintln!("{what}: {:.1} ms", since.elapsed().as_secs_f64() * 1000.0) }
 }
 fn item(m: &NSMenu, title: &str, action: Sel, key: &str, tag: isize) {
     // SAFETY: the actions exist in the delegate or in the responders of AppKit
@@ -1299,11 +1303,11 @@ fn menus(mtm: MainThreadMarker) -> Retained<NSMenu> {
         m
     };
     let line = |m: &NSMenu| m.addItem(&NSMenuItem::separatorItem(mtm));
-    let m = menu("CalcCraft");
-    item(&m, "About CalcCraft", sel!(orderFrontStandardAboutPanel:), "", 0);
+    let m = menu("Numogram");
+    item(&m, "About Numogram", sel!(orderFrontStandardAboutPanel:), "", 0);
     line(&m);
-    item(&m, "Hide CalcCraft", sel!(hide:), "h", 0);
-    item(&m, "Quit CalcCraft", sel!(terminate:), "q", 0);
+    item(&m, "Hide Numogram", sel!(hide:), "h", 0);
+    item(&m, "Quit Numogram", sel!(terminate:), "q", 0);
     let m = menu("File");
     item(&m, "New Sheet", sel!(newSheet:), "n", 0);
     item(&m, "Open…", sel!(openSheet:), "o", 0);
@@ -1350,8 +1354,14 @@ fn menus(mtm: MainThreadMarker) -> Retained<NSMenu> {
 
 pub fn run() {
     let started = Instant::now();
+    // The first text of a process loads the fonts of the system: done here while AppKit gets up.
+    std::thread::spawn(|| objc2::rc::autoreleasepool(|_| {
+        let f = Fonts::new(15.0);
+        measure("0", &f.input);
+        for style in [Style::Roman, Style::Italic] { f.width("x∫≔Ω", style, 19.5); }
+    }));
     let mtm = MainThreadMarker::new().expect("the main thread");
-    let folder = std::env::var_os("CALCCRAFT_FOLDER").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("a home folder")).join("Library/Application Support/local.calccraft"));
+    let folder = std::env::var_os("NUMOGRAM_FOLDER").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("a home folder")).join("Library/Application Support/local.numogram"));
     std::fs::create_dir_all(&folder).expect("a folder for the sheet");
     let settings: Settings = std::fs::read(folder.join("settings.json")).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
     let text = std::fs::read_to_string(folder.join("sheet.txt")).unwrap_or_else(|_| EXAMPLES.into());
@@ -1387,7 +1397,7 @@ pub fn run() {
         window: OnceCell::new(), view: OnceCell::new(), scroll: OnceCell::new(), side: OnceCell::new(), status: OnceCell::new(), list: OnceCell::new(),
         drawn: Cell::new(false), delegate: delegate.clone(),
         #[cfg(debug_assertions)]
-        script: RefCell::new(std::env::var("CALCCRAFT_SCRIPT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default()),
+        script: RefCell::new(std::env::var("NUMOGRAM_SCRIPT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default()),
         #[cfg(debug_assertions)]
         calm: Cell::new(false),
         settings: RefCell::new(settings),
@@ -1399,7 +1409,7 @@ pub fn run() {
     let window = unsafe { NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect, style, NSBackingStoreType::Buffered, false) };
     unsafe { window.setReleasedWhenClosed(false) };
     time("frame", started);
-    window.setTitle(&NSString::from_str("CalcCraft"));
+    window.setTitle(&NSString::from_str("Numogram"));
     window.setMinSize(NSSize::new(560.0, 300.0));
     window.setTitlebarAppearsTransparent(true);
     window.setTabbingMode(NSWindowTabbingMode::Disallowed);
@@ -1434,7 +1444,7 @@ pub fn run() {
     v.setVerticallyResizable(true);
     v.setHorizontallyResizable(false);
     v.setTextContainerInset(NSSize::new((GUTTER + RIGHT) / 2.0, 90.0));
-    v.setRichText(false);
+    // setRichText(false) costs 15 ms of the start; Paper takes and gives only plain text instead.
     v.setImportsGraphics(false);
     v.setAllowsUndo(true);
     v.setAutomaticQuoteSubstitutionEnabled(false);
@@ -1447,7 +1457,9 @@ pub fn run() {
     v.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     scroll.setDocumentView(Some(&v));
     let content = NSView::initWithFrame(NSView::alloc(mtm), rect);
+    time("text view set", started);
     let side = panel::make(mtm, rect.size.height);
+    time("side", started);
     unsafe { side.2.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
     let status = bars::status(mtm, rect.size.width);
     content.addSubview(&scroll);
@@ -1460,20 +1472,32 @@ pub fn run() {
     let _ = a.scroll.set(scroll);
     let _ = a.side.set(side);
     let _ = a.status.set(status);
-    let _ = a.list.set(bars::list(mtm));
+    // The list of completions waits for the first letter.
 
     v.setString(&NSString::from_str(&text));
     v.setSelectedRange(NSRange::new(v.string().length(), 0));
     a.wear();
+    time("wear", started);
     a.place();
+    time("place", started);
     a.refresh();
     time("sheet", started);
     a.raise();
     window.makeFirstResponder(Some(&v));
     window.makeKeyAndOrderFront(None);
     v.scrollRangeToVisible(selection(&v));
+    time("front", started);
+    // Shows the sheet now, not after AppKit has finished its launch.
+    window.displayIfNeeded();
+    // SAFETY: a class method without arguments
+    if let Some(c) = objc2::runtime::AnyClass::get(c"CATransaction") { let _: () = unsafe { msg_send![c, flush] }; }
+    time("shown", started);
     ns.activate();
-    a.read_manual();
+    // What is not needed for the first line comes behind the first picture.
+    dispatch2::DispatchQueue::main().exec_async(|| if let Some(a) = app() {
+        a.fill_panel();
+        a.read_manual();
+    });
     time("ready", started);
     #[cfg(debug_assertions)]
     let _timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(0.15, &delegate, sel!(step:), None, true) };

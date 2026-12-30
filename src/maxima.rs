@@ -48,7 +48,7 @@ pub struct Maxima {
 }
 
 pub fn program() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("CALCCRAFT_MAXIMA") {
+    if let Some(p) = std::env::var_os("NUMOGRAM_MAXIMA") {
         return Some(p.into()).filter(|p: &PathBuf| p.exists());
     }
     let path = std::env::var_os("PATH").unwrap_or_default();

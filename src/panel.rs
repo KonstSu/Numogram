@@ -185,7 +185,7 @@ impl Keys {
                 _ => {
                     let mut last = "";
                     for f in functions.iter() {
-                        let group = if f.group == "CalcCraft" { "CALCCRAFT" } else { "MAXIMA" };
+                        let group = if f.group == "Numogram" { "NUMOGRAM" } else { "MAXIMA" };
                         if group != last { title(&mut keys, &mut y, group) }
                         last = group;
                         function(&mut keys, &mut y, f);

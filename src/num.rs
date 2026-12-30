@@ -135,6 +135,8 @@ pub fn function(name: &str, a: &Num) -> Option<Num> {
         "atanh" => cc(|c| a.atanh(P, RM, c)),
         "abs" => a.abs(),
         "sign" => if a.is_zero() { int(0) } else if a.is_negative() { int(-1) } else { one },
+        "trunc" => { let f = if a.is_negative() { function("ceil", a)? } else { function("floor", a)? }; f }
+        "frac" => sub(a, &function("trunc", a)?),
         "floor" => whole(a).unwrap_or_else(|| a.floor()),
         "ceil" => whole(a).unwrap_or_else(|| a.ceil()),
         "round" => if a.is_negative() { sub(a, &parse("0.5")).ceil() } else { add(a, &parse("0.5")).floor() },

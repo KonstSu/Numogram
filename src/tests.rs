@@ -44,7 +44,7 @@ fn names() {
     check(&[
         ("a = 2", "2"), ("b = a + 1", "3"), ("a = a + 1", "3"), ("a*b", "9"), ("f(t) = t^2 + b", ""), ("f(3)", "12"), ("f(1, 2)", "! f takes 1 value"), ("sin = 3", "! sin already has a meaning"),
         ("q = 1/0", "! Division by zero"), ("q + 1", "! q has an error above"), ("# a remark", ""), ("4 # a remark", "4"), ("foo(3)", "! Unknown function foo"), ("5 +", "! This is not finished"),
-        ("2 3", "! An operator is missing before 3"), ("g(a) = 2 a", ""), ("g(5)", "10"), ("a", "3"),
+        ("2 3", "! An operator is missing before 3"), ("g(a) = 2 a", ""), ("g(5)", "10"), ("a", "3"), ("-5 | 3", "! This is not finished"), ("2|-3|", "6"),
     ]);
 }
 #[test]
@@ -66,11 +66,11 @@ fn questions() {
     assert_eq!(in_terminal(text, &yes), "sqrt(π)/(2*sqrt(a))  (a positive)\n");
 }
 /// SpeedCrunch has a large set of checks. They are not part of this repository:
-/// CALCCRAFT_CHECKS=file cargo test speedcrunch -- --ignored --nocapture
+/// NUMOGRAM_CHECKS=file cargo test speedcrunch -- --ignored --nocapture
 #[test]
 #[ignore]
 fn speedcrunch() {
-    let checks = std::fs::read_to_string(std::env::var("CALCCRAFT_CHECKS").unwrap()).unwrap();
+    let checks = std::fs::read_to_string(std::env::var("NUMOGRAM_CHECKS").unwrap()).unwrap();
     let s = sheet::Sheet { digits: 50, ..Default::default() };
     let value = |t: &str| match expr::parse(t, &sheet::nobody()).ok()?.what { expr::Statement::Expr(e) if e.free().is_empty() => eval::eval(&e).ok(), _ => None };
     let (mut good, mut bad, mut other) = (0, 0, 0);
@@ -91,4 +91,31 @@ fn speedcrunch() {
         }
     }
     println!("{good} the same, {bad} different, {other} not comparable");
+}
+
+/// Every example of SYNTAX.md: `input` then its result behind `→`. The page and the program must not drift apart.
+#[test]
+fn syntax_page() {
+    let page = include_str!("../SYNTAX.md");
+    let mut sheets = 0;
+    for block in page.split("```numogram\n").skip(1) {
+        let block = block.split("```").next().unwrap();
+        let lines: Vec<(&str, &str)> = block.lines().map(|l| l.split_once("→").map_or((l.trim(), ""), |(a, b)| (a.trim(), b.trim()))).collect();
+        check(&lines);
+        sheets += 1;
+    }
+    assert_eq!(sheets, 7);
+}
+
+/// Simple lines must not be felt. cargo test --release speed -- --ignored --nocapture
+#[test]
+#[ignore]
+fn speed() {
+    for line in ["2 + 2*2", "sin 30° + √2", "4.7 kΩ * 3 mA", "h_P c_0/(500 nm) -> eV", "2^100", "100!", "ln(5)^3.7"] {
+        let s = sheet::Sheet { digits: 12, ..Default::default() };
+        s.run(line);
+        let t = std::time::Instant::now();
+        for _ in 0..500 { std::hint::black_box(s.run(line)); }
+        println!("{line}: {:.1} µs", t.elapsed().as_secs_f64() * 1e6 / 500.0);
+    }
 }

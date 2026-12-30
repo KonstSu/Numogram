@@ -1,4 +1,4 @@
-//! CalcCraft: a quick calculator with units that asks Maxima for symbolic mathematics.
+//! Numogram: a quick calculator with units that asks Maxima for symbolic mathematics.
 mod app;
 mod bars;
 mod catalog;
@@ -26,7 +26,7 @@ fn main() {
 /// Functions of Maxima by name, with their packages.
 fn external() -> std::rc::Rc<std::collections::HashMap<String, String>> {
     let Some(p) = maxima::program() else { return Default::default() };
-    let kept = std::env::temp_dir().join("calccraft-manual.txt");
+    let kept = std::env::temp_dir().join("numogram-manual.txt");
     std::rc::Rc::new(catalog::maxima_functions(&p, &kept).into_iter().map(|f| (f.name, f.package)).collect())
 }
 
@@ -34,7 +34,7 @@ fn external() -> std::rc::Rc<std::collections::HashMap<String, String>> {
 fn in_terminal(text: &str, answers: &maxima::Answers) -> String {
     let mut s = sheet::Sheet { digits: 12, answers: answers.clone(), external: external(), ..Default::default() };
     let (tell, replies) = std::sync::mpsc::channel();
-    let m = maxima::Maxima::new(std::env::temp_dir().join("calccraft-maxima"), move |q, r| drop(tell.send((q, r))));
+    let m = maxima::Maxima::new(std::env::temp_dir().join("numogram-maxima"), move |q, r| drop(tell.send((q, r))));
     loop {
         let (rows, wanted) = s.run(text);
         let missing: Vec<_> = wanted.iter().filter(|q| !s.cache.contains_key(*q)).cloned().collect();

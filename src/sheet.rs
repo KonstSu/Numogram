@@ -159,6 +159,7 @@ impl Sheet {
             Statement::Var(n, e) => (Some(n), None, e),
             Statement::Fun(n, a, e) => (Some(n), Some(a), e),
         };
+        if ex.any(&|e| matches!(e, Ex::Call(n, _) if &**n == "range")) { return Row::new(View::Error("A range belongs into int, sum or brackets: (1..5)".into(), false)) }
         let bound = params.clone().unwrap_or_default();
         let alone = name.is_none() && matches!(&ex, Ex::Sym(_));
         let solve_it = match (&name, &ex) {
@@ -173,12 +174,17 @@ impl Sheet {
             _ => None,
         };
         let asked = solve_it.as_ref().unwrap_or(&ex);
+        // `-> decimal` is about the look of the answer, not a function to work out.
+        let (asked, decimal) = match asked { Ex::Call(n, a) if &**n == "decimal" && a.len() == 1 => (&a[0], true), e => (e, false) };
         let cas_typed = asked.any(&|e| matches!(e, Ex::Call(n, _) if expr::symbolic(n)));
         if p.unclosed && cas_typed { return Row::new(View::Error("A bracket is open".into(), true)) }
 
         let found = self.resolve(asked, env, &bound, &mut vec![]).and_then(|r| self.work(&r, wanted, params.is_some()).map(|f| (r, f)));
         let (resolved, found) = match found {
-            Ok(x) => x,
+            Ok((r, mut f)) => {
+                if decimal && let Some(a) = f.approx.take() { f.result = a }
+                (r, f)
+            }
             Err(stop) => {
                 if let Some(n) = name { Rc::make_mut(env).insert(n, if matches!(stop, Stop::Pending) { Def::Waiting } else { Def::Broken }); }
                 return Row::new(match stop { Stop::Pending => View::Pending, Stop::Wrong(s) => View::Error(s, false) });
@@ -247,8 +253,17 @@ impl Sheet {
                 Some(Def::Waiting) => { *stop = Some(Stop::Pending); e.clone() }
                 Some(Def::Broken) => { *stop = Some(Stop::Wrong(format!("{s} has an error above"))); e.clone() }
                 Some(Def::Fun(..)) => { *stop = Some(Stop::Wrong(format!("{s} is a function: {s}(…)"))); e.clone() }
-                None => constant(s).unwrap_or_else(|| e.clone()),
+                None => match s.rsplit_once('_') {
+                    // s_1: the first of s
+                    Some((base, n)) if n.parse::<u32>().is_ok() && matches!(env.get(base), Some(Def::Var(Ex::List(_) | Ex::Call(..)) | Def::Waiting | Def::Broken)) => self.part(base, &[expr::num(n)], env, bound, within, stop),
+                    _ => constant(s).unwrap_or_else(|| e.clone()),
+                },
             },
+            Ex::Call(n, args) if &**n == "index" && matches!(args.first(), Some(Ex::Sym(_))) => {
+                let Ex::Sym(s) = &args[0] else { unreachable!() };
+                let at: Vec<Ex> = args[1..].iter().map(|a| self.resolved(a, env, bound, within, stop)).collect();
+                if stop.is_some() { e.clone() } else { self.part(s, &at, env, bound, within, stop) }
+            }
             Ex::Call(n, args) => match env.get(&**n) {
                 Some(Def::Fun(params, body, theirs)) => {
                     if params.len() != args.len() {
@@ -280,6 +295,34 @@ impl Sheet {
         }
     }
 
+    /// `s[1]`, `M[1, 2]`: a part of a list or matrix; of a solution x = 2 its value.
+    fn part(&self, name: &str, at: &[Ex], env: &Env, bound: &[String], within: &mut Vec<String>, stop: &mut Option<Stop>) -> Ex {
+        let none = Ex::List(vec![]);
+        let mut e = match env.get(name) {
+            Some(Def::Var(v)) => v.clone(),
+            Some(Def::Waiting) => { *stop = Some(Stop::Pending); return none }
+            Some(Def::Broken) => { *stop = Some(Stop::Wrong(format!("{name} has an error above"))); return none }
+            _ => { *stop = Some(Stop::Wrong(format!("{name} has no parts"))); return none }
+        };
+        if let Ex::Val(_, x) = &e { e = (**x).clone() }
+        for a in at {
+            let n = eval::eval(a).ok().and_then(|q| crate::num::to_i64(&q.v));
+            let parts = match &e { Ex::List(l) => l, Ex::Call(n, l) if &**n == "matrix" => l, _ => { *stop = Some(Stop::Wrong(format!("{name} has no parts"))); return none } };
+            let Some(p) = n.filter(|n| *n > 0).and_then(|n| parts.get(n as usize - 1)) else {
+                *stop = Some(Stop::Wrong(format!("{name} has {} part{}, counted from 1", parts.len(), if parts.len() == 1 { "" } else { "s" })));
+                return none;
+            };
+            e = p.clone();
+            // A vector has rows of one.
+            if at.len() == 1 && let Ex::List(l) = &e && let [one] = &l[..] { e = one.clone() }
+        }
+        if let Ex::Eq(_, v) = &e { e = (**v).clone() }
+        within.push(name.into());
+        let r = self.resolved(&e, env, bound, within, stop);
+        within.pop();
+        r
+    }
+
     fn work(&self, e: &Ex, wanted: &mut Vec<String>, quiet: bool) -> Result<Found, Stop> {
         if e.size(20_000) >= 20_000 { return Err(Stop::Wrong("This expression is too large".into())) }
         let symbolic = !e.free().is_empty() || e.any(&|e| matches!(e, Ex::Call(n, _) if expr::symbolic(n)) || matches!(e, Ex::List(_)));
@@ -298,7 +341,7 @@ impl Sheet {
         let target = match e { Ex::Conv(_, u) => Some(u.clone()), _ => None };
         let mut query = e.maxima();
         let mut packages: Vec<&String> = vec![];
-        e.each(&mut |e| if let Ex::Call(n, _) = e && let Some(p) = self.external.get(&**n) && !p.is_empty() && !packages.contains(&p) { packages.push(p) });
+        e.each(&mut |e| if let Ex::Call(n, _) = e && let Some(p) = self.external.get(n.trim_end_matches("_p")) && !p.is_empty() && !packages.contains(&p) { packages.push(p) });
         for p in packages { query = format!("(cc_load(\"{p}\"),{query})") }
         wanted.push(query.clone());
         match self.cache.get(&query) {
@@ -326,6 +369,7 @@ impl Sheet {
                 }
                 if only { notes.push("Numeric result".into()) }
                 // A plain quantity in the end: show it as one.
+                if r.free().is_empty() && r.any(&|e| matches!(e, Ex::Unit(_))) && let Err(No::Wrong(s)) = eval::eval(&r) && s.starts_with("Cannot ") { return Err(Stop::Wrong(s)) }
                 if r.free().is_empty() && r.any(&|e| matches!(e, Ex::Unit(_))) && let Ok(q) = eval::eval(&match target { Some(u) => Ex::Conv(Rc::new(r.clone()), u), None => r.clone() }) {
                     return Ok(Found { result: eval::show(&q, self.digits), approx: None, notes, asked, cas: true, question: None });
                 }
@@ -453,6 +497,10 @@ fn tidy(e: &Ex, digits: usize) -> Ex {
         Ex::Pow(b, x) if **b != sym("e") => match &**x {
             Ex::Div(one, n) if **one == expr::num("1") && matches!(**n, Ex::Num(_)) => {
                 if **n == expr::num("3") { call("cbrt", vec![(**b).clone()]) } else { call("root", vec![(**n).clone(), (**b).clone()]) }
+            }
+            // 2^(3/2) is 2 √2
+            Ex::Div(p, two) if **two == expr::num("2") && let (Ex::Num(p), Ex::Num(n)) = (&**p, &**b) && let (Ok(p), Ok(n)) = (p.parse::<u32>(), n.parse::<u64>()) && p > 1 && let Some(whole) = n.checked_pow(p / 2) => {
+                Ex::Mul(Rc::new(expr::num(whole.to_string())), Rc::new(call("sqrt", vec![(**b).clone()])))
             }
             _ => e,
         },

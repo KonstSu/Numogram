@@ -98,21 +98,21 @@ pub const SIGNS: &[(&str, &str)] = &[
 /// Text to insert, with □ for the places to fill, and a name.
 pub const TEMPLATES: &[(&str, &[(&str, &str)])] = &[
     ("CALCULUS", &[
-        ("integrate(□, x)", "indefinite integral"), ("integrate(□, x, □, □)", "definite integral"), ("diff(□, x)", "derivative"), ("diff(□, x, 2)", "second derivative"),
-        ("limit(□, x, □)", "limit"), ("limit(□, x, □, right)", "limit from the right"), ("sum(□, k, 1, □)", "sum"), ("product(□, k, 1, □)", "product"),
+        ("int(□, x)", "indefinite integral"), ("int(□, x = □..□)", "definite integral"), ("diff(□, x)", "derivative"), ("diff(□, x$2)", "second derivative"),
+        ("limit(□, x = □)", "limit"), ("limit(□, x = □, right)", "limit from the right"), ("sum(□, k = 1..□)", "sum"), ("product(□, k = 1..□)", "product"), ("subs(x = □, □)", "value at a point"),
     ]),
     ("ALGEBRA", &[
         ("□/(□)", "fraction"), ("(□)^□", "power"), ("sqrt(□)", "square root"), ("root(□, □)", "n-th root"), ("abs(□)", "absolute value"), ("exp(□)", "power of e"), ("log(□, □)", "logarithm to a base"), ("nCr(□, □)", "binomial coefficient"),
     ]),
     ("MATRICES", &[
-        ("[□, □; □, □]", "2 × 2 matrix"), ("[□, □, □; □, □, □; □, □, □]", "3 × 3 matrix"), ("[□; □]", "vector of 2"), ("[□; □; □]", "vector of 3"),
+        ("(□, □; □, □)", "2 × 2 matrix"), ("(□, □, □; □, □, □; □, □, □)", "3 × 3 matrix"), ("(□; □)", "vector of 2"), ("(□; □; □)", "vector of 3"),
         ("det(□)", "determinant"), ("inv(□)", "inverse"), ("transpose(□)", "transpose"), ("eigenvalues(□)", "eigenvalues"),
     ]),
 ];
 /// Commands that read better as words.
 pub const COMMANDS: &[(&str, &str)] = &[
-    ("solve(□ = □, x)", "equation"), ("solve([□ = □, □ = □], [x, y])", "system"), ("nsolve(□ = □, x, □, □)", "number between"), ("simplify(□)", "simplify"), ("expand(□)", "expand"), ("factor(□)", "factor"),
-    ("partfrac(□, x)", "partial fractions"), ("taylor(□, x, 0, 5)", "series"), ("subst(□, x, □)", "substitute"), ("laplace(□, t, s)", "Laplace"), ("ilt(□, s, t)", "inverse Laplace"), ("dsolve(diff(y, x) = □, y, x)", "diff. equation"),
+    ("solve(□ = □, x)", "equation"), ("solve((□ = □, □ = □), (x, y))", "system"), ("nsolve(□ = □, x = □..□)", "number between"), ("dsolve(y' = □, y(x))", "diff. equation"), ("simplify(□)", "simplify"), ("expand(□)", "expand"), ("factor(□)", "factor"),
+    ("partfrac(□, x)", "partial fractions"), ("taylor(□, x = 0, 5)", "series"), ("laplace(□, t, s)", "Laplace"), ("ilt(□, s, t)", "inverse Laplace"), ("mean(□)", "mean"), ("std(□)", "deviation, n − 1"),
 ];
 pub const UNITS: &[(&str, &[&str])] = &[
     ("LENGTH", &["m", "km", "cm", "mm", "µm", "nm", "Å", "inch", "ft", "yd", "mi"]),
@@ -132,21 +132,21 @@ pub struct Function {
     pub name: String,
     pub call: String,
     pub about: String,
-    /// Chapter of the manual, or `CalcCraft`.
+    /// Chapter of the manual, or `Numogram`.
     pub group: String,
     /// Package of Maxima to load first.
     pub package: String,
 }
 const OWN: &[(&str, &str)] = &[
-    ("integrate(f, x, a, b)", "Integral; without a and b the indefinite one"), ("diff(f, x, n)", "Derivative, n times"), ("solve(equation, x)", "Solves an equation, or [equations], [names]"),
-    ("nsolve(equation, x, from, to)", "A solution as a number between two limits"), ("limit(f, x, a, side)", "Limit; side is left or right"), ("sum(f, k, from, to)", "Sum, also to inf"), ("product(f, k, from, to)", "Product"),
-    ("taylor(f, x, a, n)", "Series around a up to the power n"), ("factor(f)", "Writes as a product"), ("expand(f)", "Multiplies out"), ("simplify(f)", "Looks for the shortest form"), ("partfrac(f, x)", "Partial fractions"),
-    ("laplace(f, t, s)", "Laplace transform"), ("ilt(f, s, t)", "Inverse Laplace transform"), ("subst(f, x, a)", "Puts a in the place of x"), ("dsolve(equation, y, x)", "Solves a differential equation"),
+    ("int(f, x = a..b)", "Integral; int(f, x) is the indefinite one"), ("diff(f, x$n)", "Derivative, n times; diff(f, x, y) by both"), ("solve(equation, x)", "Solves an equation, or (equations), (names)"),
+    ("nsolve(equation, x = a..b)", "A solution as a number between two limits"), ("limit(f, x = a, side)", "Limit; side is left or right"), ("sum(f, k = a..b)", "Sum, also to inf"), ("product(f, k = a..b)", "Product"),
+    ("taylor(f, x = a, n)", "Series around a up to the power n"), ("factor(f)", "Writes as a product"), ("expand(f)", "Multiplies out"), ("simplify(f)", "Looks for the shortest form"), ("partfrac(f, x)", "Partial fractions"),
+    ("laplace(f, t, s)", "Laplace transform"), ("ilt(f, s, t)", "Inverse Laplace transform"), ("subs(x = a, f)", "Puts a in the place of x"), ("dsolve(equation, y(x))", "Solves a differential equation; y' is the derivative"),
     ("sin(x)", "Sine, x in radians or 30°"), ("cos(x)", "Cosine"), ("tan(x)", "Tangent"), ("cot(x)", "Cotangent"), ("sec(x)", "Secant"), ("csc(x)", "Cosecant"), ("asin(x)", "Inverse sine"), ("acos(x)", "Inverse cosine"), ("atan(x)", "Inverse tangent"),
     ("atan2(y, x)", "Angle of the point x, y"), ("sinh(x)", "Hyperbolic sine"), ("cosh(x)", "Hyperbolic cosine"), ("tanh(x)", "Hyperbolic tangent"), ("asinh(x)", "Inverse hyperbolic sine"), ("acosh(x)", "Inverse hyperbolic cosine"), ("atanh(x)", "Inverse hyperbolic tangent"),
-    ("sqrt(x)", "Square root"), ("cbrt(x)", "Cube root"), ("root(n, x)", "n-th root"), ("exp(x)", "Power of e"), ("ln(x)", "Natural logarithm"), ("log(x)", "Decimal logarithm; log(b, x) to the base b"), ("log2(x)", "Binary logarithm"),
-    ("abs(x)", "Absolute value"), ("sign(x)", "−1, 0 or 1"), ("floor(x)", "Rounds down"), ("ceil(x)", "Rounds up"), ("round(x, digits)", "Rounds, to digits after the point"), ("min(a, b)", "Smallest"), ("max(a, b)", "Largest"),
-    ("mod(a, b)", "Remainder with the sign of b"), ("gcd(a, b)", "Greatest common divisor"), ("lcm(a, b)", "Least common multiple"), ("nCr(n, k)", "Combinations"), ("nPr(n, k)", "Arrangements"), ("gamma(x)", "Gamma function"), ("erf(x)", "Error function"),
+    ("sqrt(x)", "Square root"), ("cbrt(x)", "Cube root"), ("root(n, x)", "n-th root"), ("exp(x)", "Power of e"), ("ln(x)", "Natural logarithm"), ("lg(x)", "Decimal logarithm, also log(x)"), ("log(b, x)", "Logarithm to the base b"), ("lb(x)", "Binary logarithm"),
+    ("abs(x)", "Absolute value"), ("sign(x)", "−1, 0 or 1"), ("floor(x)", "Rounds down"), ("ceil(x)", "Rounds up"), ("trunc(x)", "Without the fraction"), ("frac(x)", "Only the fraction"), ("round(x, digits)", "Rounds, to digits after the point"), ("min(a, b)", "Smallest"), ("max(a, b)", "Largest"),
+    ("mod(a, b)", "Remainder with the sign of b, also a mod b"), ("mean(list)", "Mean"), ("std(list)", "Standard deviation of a sample, n − 1"), ("std_p(list)", "Standard deviation of all, n"), ("var(list)", "Variance of a sample, n − 1"), ("var_p(list)", "Variance of all, n"), ("gcd(a, b)", "Greatest common divisor"), ("lcm(a, b)", "Least common multiple"), ("nCr(n, k)", "Combinations"), ("nPr(n, k)", "Arrangements"), ("gamma(x)", "Gamma function"), ("erf(x)", "Error function"),
     ("det(M)", "Determinant of a matrix"), ("inv(M)", "Inverse of a matrix"),
 ];
 /// Things that touch files, windows or the state of the program, or need text in quotes.
@@ -159,7 +159,7 @@ const FORBIDDEN: &[&str] = &[
 ];
 
 pub fn own() -> Vec<Function> {
-    OWN.iter().map(|(c, a)| Function { name: c.split('(').next().unwrap().into(), call: c.to_string(), about: a.to_string(), group: "CalcCraft".into(), package: String::new() }).collect()
+    OWN.iter().map(|(c, a)| Function { name: c.split('(').next().unwrap().into(), call: c.to_string(), about: a.to_string(), group: "Numogram".into(), package: String::new() }).collect()
 }
 
 /// The manual next to a program of Maxima.
@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn the_manual_of_maxima() {
         let Some(p) = crate::maxima::program() else { return };
-        let kept = std::env::temp_dir().join(format!("calccraft-manual-{}", std::process::id()));
+        let kept = std::env::temp_dir().join(format!("numogram-manual-{}", std::process::id()));
         let all = maxima_functions(&p, &kept);
         assert_eq!(all, maxima_functions(&p, &kept));
         std::fs::remove_file(kept).unwrap();
