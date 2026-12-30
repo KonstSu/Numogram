@@ -8,12 +8,57 @@
   <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g)"/>
   <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#d)"/>
   <rect x="103" y="103" width="818" height="818" rx="182" fill="none" stroke="url(#e)" stroke-width="6"/>
-  <g fill="none" stroke-linecap="round" id="s">
-    <g filter="url(#b)" opacity=".75">
-      <path d="M540 262c-60-36-112 4-124 90l-52 326c-14 90-64 130-126 92" stroke="#62f0d2" stroke-width="56"/>
-      <path d="M598 470H796M598 598H796" stroke="#ff5ca8" stroke-width="56"/>
+  <!-- The numogram: 1 2 4 8 7 5 is the circuit of doubling; partners that sum to nine face each other. Above 3 6, the Warp; below 9 0, the Plex. -->
+  <g fill="none" stroke-linecap="round">
+    <g filter="url(#b)" opacity=".7">
+      <path d="M387 362L637 362" stroke="#62f0d2" stroke-width="14" opacity="0.45"/>
+      <path d="M637 362L762 512" stroke="#62f0d2" stroke-width="14" opacity="0.45"/>
+      <path d="M762 512L637 662" stroke="#62f0d2" stroke-width="14" opacity="0.45"/>
+      <path d="M637 662L387 662" stroke="#62f0d2" stroke-width="14" opacity="0.45"/>
+      <path d="M387 662L262 512" stroke="#62f0d2" stroke-width="14" opacity="0.45"/>
+      <path d="M262 512L387 362" stroke="#62f0d2" stroke-width="14" opacity="0.45"/>
+      <path d="M387 362L637 662" stroke="#62f0d2" stroke-width="26" opacity="1"/>
+      <path d="M637 362L387 662" stroke="#62f0d2" stroke-width="26" opacity="1"/>
+      <path d="M262 512L762 512" stroke="#62f0d2" stroke-width="26" opacity="1"/>
+      <path d="M387 222L637 222" stroke="#ff5ca8" stroke-width="26" opacity="1"/>
+      <path d="M387 802L637 802" stroke="#8fb4ff" stroke-width="26" opacity="1"/>
+      <path d="M637 222C637 120 387 120 387 222" stroke="#ff5ca8" stroke-width="14" opacity=".6"/>
+      <path d="M637 802C637 904 387 904 387 802" stroke="#8fb4ff" stroke-width="14" opacity=".6"/>
     </g>
-    <path d="M540 262c-60-36-112 4-124 90l-52 326c-14 90-64 130-126 92" stroke="#62f0d2" stroke-width="54"/>
-    <path d="M598 470H796M598 598H796" stroke="#ff5ca8" stroke-width="54"/>
+      <path d="M387 362L637 362" stroke="#62f0d2" stroke-width="14" opacity="0.45"/>
+      <path d="M637 362L762 512" stroke="#62f0d2" stroke-width="14" opacity="0.45"/>
+      <path d="M762 512L637 662" stroke="#62f0d2" stroke-width="14" opacity="0.45"/>
+      <path d="M637 662L387 662" stroke="#62f0d2" stroke-width="14" opacity="0.45"/>
+      <path d="M387 662L262 512" stroke="#62f0d2" stroke-width="14" opacity="0.45"/>
+      <path d="M262 512L387 362" stroke="#62f0d2" stroke-width="14" opacity="0.45"/>
+      <path d="M387 362L637 662" stroke="#62f0d2" stroke-width="26" opacity="1"/>
+      <path d="M637 362L387 662" stroke="#62f0d2" stroke-width="26" opacity="1"/>
+      <path d="M262 512L762 512" stroke="#62f0d2" stroke-width="26" opacity="1"/>
+      <path d="M387 222L637 222" stroke="#ff5ca8" stroke-width="26" opacity="1"/>
+      <path d="M387 802L637 802" stroke="#8fb4ff" stroke-width="26" opacity="1"/>
+      <path d="M637 222C637 120 387 120 387 222" stroke="#ff5ca8" stroke-width="14" opacity=".6"/>
+      <path d="M637 802C637 904 387 904 387 802" stroke="#8fb4ff" stroke-width="14" opacity=".6"/>
+      <circle cx="387" cy="362" r="44" fill="#0b1018" stroke="#62f0d2" stroke-width="16"/>
+      <circle cx="637" cy="362" r="44" fill="#0b1018" stroke="#62f0d2" stroke-width="16"/>
+      <circle cx="762" cy="512" r="44" fill="#0b1018" stroke="#62f0d2" stroke-width="16"/>
+      <circle cx="637" cy="662" r="44" fill="#0b1018" stroke="#62f0d2" stroke-width="16"/>
+      <circle cx="387" cy="662" r="44" fill="#0b1018" stroke="#62f0d2" stroke-width="16"/>
+      <circle cx="262" cy="512" r="44" fill="#0b1018" stroke="#62f0d2" stroke-width="16"/>
+      <circle cx="387" cy="222" r="44" fill="#0b1018" stroke="#ff5ca8" stroke-width="16"/>
+      <circle cx="637" cy="222" r="44" fill="#0b1018" stroke="#ff5ca8" stroke-width="16"/>
+      <circle cx="387" cy="802" r="44" fill="#0b1018" stroke="#8fb4ff" stroke-width="16"/>
+      <circle cx="637" cy="802" r="44" fill="#0b1018" stroke="#8fb4ff" stroke-width="16"/>
+  </g>
+  <g font-family="Menlo" font-weight="bold" font-size="54" text-anchor="middle">
+      <text class="digit" x="387" y="381" fill="#62f0d2">1</text>
+      <text class="digit" x="637" y="381" fill="#62f0d2">2</text>
+      <text class="digit" x="762" y="531" fill="#62f0d2">4</text>
+      <text class="digit" x="637" y="681" fill="#62f0d2">8</text>
+      <text class="digit" x="387" y="681" fill="#62f0d2">7</text>
+      <text class="digit" x="262" y="531" fill="#62f0d2">5</text>
+      <text class="digit" x="387" y="241" fill="#ff5ca8">3</text>
+      <text class="digit" x="637" y="241" fill="#ff5ca8">6</text>
+      <text class="digit" x="387" y="821" fill="#8fb4ff">9</text>
+      <text class="digit" x="637" y="821" fill="#8fb4ff">0</text>
   </g>
 </svg>

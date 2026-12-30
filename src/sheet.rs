@@ -1,4 +1,5 @@
 //! The sheet: lines of text in, results out. Everything is worked out again on every change.
+use crate::plot::{self, Plot, Range};
 use crate::{
     eval::{self, No},
     expr::{self, Ex, Names, Statement, Trouble, call, sym},
@@ -14,6 +15,7 @@ pub enum View {
     Empty,
     /// A number, with its unit; fits on the line of the input.
     Value(Ex),
+    Plot(Rc<Plot>),
     /// Something to typeset below the input.
     Formula(Ex),
     /// Maxima is at work.
@@ -159,6 +161,18 @@ impl Sheet {
             Statement::Var(n, e) => (Some(n), None, e),
             Statement::Fun(n, a, e) => (Some(n), Some(a), e),
         };
+        if let Ex::Call(n, a) = &ex && &**n == "plot" {
+            if let Some(n) = name {
+                Rc::make_mut(env).insert(n, Def::Broken);
+                return Row::new(View::Error("A plot has no value: write it without a name".into(), false));
+            }
+            return match self.plot(a, env, wanted) {
+                Ok(p) => Row { notes: p.curves.iter().all(|c| p.trace_is_empty(c)).then(|| "Nothing to draw in this range".into()).into_iter().collect(), ..Row::new(View::Plot(Rc::new(p))) },
+                Err(Stop::Pending) => Row::new(View::Pending),
+                Err(Stop::Wrong(s)) => Row::new(View::Error(s, p.unclosed)),
+            };
+        }
+        if ex.any(&|e| matches!(e, Ex::Call(n, _) if &**n == "plot")) { return Row::new(View::Error("A plot stands alone on its line".into(), false)) }
         if ex.any(&|e| matches!(e, Ex::Call(n, _) if &**n == "range")) { return Row::new(View::Error("A range belongs into int, sum or brackets: (1..5)".into(), false)) }
         let bound = params.clone().unwrap_or_default();
         let alone = name.is_none() && matches!(&ex, Ex::Sym(_));
@@ -230,6 +244,47 @@ impl Sheet {
             View::Formula(found.result.clone())
         };
         Row { view, typed: None, defines: None, plain: false, result: Some(found.result), approx: found.approx, notes, assumed: found.asked }
+    }
+
+    fn plot(&self, a: &[Ex], env: &Env, wanted: &mut Vec<String>) -> Result<Plot, Stop> {
+        let asked = plot::asked(a).map_err(Stop::Wrong)?;
+        let x = match asked.x {
+            Some(x) => x,
+            None => {
+                // plot(sin(t)): only one name can be meant
+                let mut free = std::collections::BTreeSet::new();
+                for c in &asked.curves { free.extend(self.resolve(c, env, &[], &mut vec![])?.free()) }
+                if free.len() > 1 { return Err(Stop::Wrong("Write plot(f, x = a..b)".into())) }
+                free.pop_first().map_or("x".into(), |x| x.to_string())
+            }
+        };
+        let bound = [x.clone()];
+        let mut curves = vec![];
+        let mut waits = false;
+        for c in asked.curves {
+            let mut e = self.resolve(&c, env, &bound, &mut vec![])?;
+            // diff, int and the like: Maxima finds the formula, then it is drawn.
+            if e.any(&|e| matches!(e, Ex::Call(n, _) if expr::symbolic(n))) {
+                match self.work(&e, wanted, false) {
+                    Ok(f) if f.question.is_some() => return Err(Stop::Wrong("Maxima has a question about this: work it out on a line of its own first".into())),
+                    Ok(f) => e = f.result,
+                    Err(Stop::Pending) => { waits = true; continue }
+                    Err(s) => return Err(s),
+                }
+            }
+            curves.push((c, e));
+        }
+        if waits { return Err(Stop::Pending) }
+        let range = |r: Option<(Ex, Ex)>| -> Result<Option<Range>, Stop> {
+            let Some((a, b)) = r else { return Ok(None) };
+            let mut v = vec![];
+            for e in [&a, &b] {
+                v.push(eval::eval(&self.resolve(e, env, &[], &mut vec![])?).map_err(|e| Stop::Wrong(match e { No::Wrong(s) => s, No::NotReal => "A range needs real numbers".into() }))?);
+            }
+            let to = v.pop().unwrap();
+            Ok(Some(Range(v.pop().unwrap(), to, Ex::List(vec![a, b]))))
+        };
+        plot::make(&x, curves, range(asked.xs)?, range(asked.ys)?).map_err(Stop::Wrong)
     }
 
     /// Puts values in the place of names. What stays is a unit, a number or a free name.

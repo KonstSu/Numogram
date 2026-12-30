@@ -104,7 +104,7 @@ fn syntax_page() {
         check(&lines);
         sheets += 1;
     }
-    assert_eq!(sheets, 7);
+    assert_eq!(sheets, 8);
 }
 
 /// Simple lines must not be felt. cargo test --release speed -- --ignored --nocapture
@@ -118,4 +118,9 @@ fn speed() {
         for _ in 0..500 { std::hint::black_box(s.run(line)); }
         println!("{line}: {:.1} µs", t.elapsed().as_secs_f64() * 1e6 / 500.0);
     }
+    let s = sheet::Sheet { digits: 12, ..Default::default() };
+    let sheet::View::Plot(p) = s.run("plot((sin(x), tan(x)/x, exp(-x^2) cos(20 x)), x)").0.remove(0).view else { panic!() };
+    let t = std::time::Instant::now();
+    for _ in 0..100 { for c in 0..3 { std::hint::black_box(p.trace(c, p.window, 1000.0, 400.0)); } }
+    println!("plot of 3 curves: {:.2} ms", t.elapsed().as_secs_f64() * 10.0);
 }

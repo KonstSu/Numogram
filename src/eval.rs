@@ -35,7 +35,7 @@ fn plain(v: Num) -> Quantity {
 fn checked(q: Quantity) -> Q {
     if q.v.is_nan() { wrong("This has no value") } else if q.v.is_inf() { wrong("This is too large") } else { Ok(q) }
 }
-fn same(a: &Quantity, b: &Quantity, what: &str) -> Result<(), No> {
+pub fn same(a: &Quantity, b: &Quantity, what: &str) -> Result<(), No> {
     if a.dim == b.dim || (a.v.is_zero() && a.dim == NONE) || (b.v.is_zero() && b.dim == NONE) { return Ok(()) }
     let name = |d: &Dim| if *d == NONE { "a plain number".into() } else { unit_ex(&units::choose(d).0, "").map_or("?".into(), |e| e.text()) };
     wrong(format!("Cannot {what} {} and {}", name(&a.dim), name(&b.dim)))

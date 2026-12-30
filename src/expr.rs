@@ -67,7 +67,7 @@ pub const PLAIN: &[&str] = &[
 /// Functions that only Maxima answers.
 pub const SYMBOLIC: &[&str] = &[
     "diff", "integrate", "solve", "nsolve", "limit", "sum", "product", "taylor", "factor", "expand", "simplify", "partfrac", "laplace",
-    "ilt", "subst", "dsolve", "matrix", "determinant", "invert", "index", "range", "exact", "decimal", "std_p", "var_p",
+    "ilt", "subst", "dsolve", "matrix", "determinant", "invert", "index", "range", "exact", "decimal", "std_p", "var_p", "plot",
 ];
 /// Functions of Maxima whose second argument is a name.
 const WITH_NAME: &[&str] = &[
@@ -1172,37 +1172,73 @@ impl Ex {
     }
     pub fn latex(&self) -> String {
         let p = |e: &Ex, level: u8| if e.level() < level { format!("\\left({}\\right)", e.latex()) } else { e.latex() };
+        if let Some((n, u)) = self.literal() { return format!("{}\\,{}", n.latex(), u.latex()) }
         match self {
-            Num(s) => s.to_string(),
-            Sym(s) => match &**s { "π" => "\\pi ".into(), "∞" => "\\infty ".into(), s => name_latex(s) },
-            Unit(s) => format!("\\,\\mathrm{{{}}}", s.replace('µ', "\\mu ").replace('Ω', "\\Omega ").replace('°', "^\\circ ")),
+            Num(s) => match s.split_once('e') {
+                Some(("1", e)) => format!("10^{{{e}}}"),
+                Some((m, e)) => format!("{m}\\cdot 10^{{{e}}}"),
+                None => s.to_string(),
+            },
+            Sym(s) => name_latex(s),
+            Unit(s) => format!("\\mathrm{{{}}}", s.replace(['µ', 'μ'], "\\mu ").replace('Ω', "\\Omega").replace('°', "^\\circ ").replace('Å', "\\text{Å}")),
             Val(_, e) => e.latex(),
             Add(a, b) => format!("{}+{}", p(a, 1), p(b, 1)),
             Sub(a, b) => format!("{}-{}", p(a, 1), p(b, 2)),
-            Mul(a, b) => format!("{}{}{}", p(a, 2), if starts_with_digit(b) { " \\cdot " } else { " " }, p(b, 2)),
+            Mul(a, b) if matches!(**b, Unit(_)) => format!("{}\\,{}", p(a, 2), b.latex()),
+            Mul(a, b) => format!("{}{}{}", p(a, 2), if starts_with_digit(b) { " \\cdot " } else { "\\, " }, p(b, 2)),
             Div(a, b) => format!("\\frac{{{}}}{{{}}}", a.latex(), b.latex()),
-            Pow(a, b) => format!("{{{}}}^{{{}}}", p(a, 4), b.latex()),
+            Pow(a, b) => match &**a {
+                // sin² x as on the screen
+                Call(n, l) if l.len() == 1 && LATEX_FUNCTIONS.contains(&&**n) && !matches!(**b, Neg(_)) => format!("\\{n}^{{{}}}\\left({}\\right)", b.latex(), l[0].latex()),
+                Call(..) => format!("{{\\left({}\\right)}}^{{{}}}", a.latex(), b.latex()),
+                _ => format!("{{{}}}^{{{}}}", p(a, 4), b.latex()),
+            },
             Neg(a) => format!("-{}", p(a, 2)),
             Fact(a) => format!("{}!", p(a, 5)),
             Pct(a) => format!("{}\\%", p(a, 5)),
             Eq(a, b) => format!("{}={}", a.latex(), b.latex()),
-            Conv(a, _) => a.latex(),
+            Conv(a, u) => format!("{} \\;\\to\\; {}", a.latex(), match &**u { Sym(s) => format!("\\mathrm{{{s}}}"), u => u.latex() }),
             List(l) => l.iter().map(Ex::latex).collect::<Vec<_>>().join(",\\quad "),
             Call(n, l) => {
                 let a: Vec<String> = l.iter().map(Ex::latex).collect();
                 match (&**n, a.len()) {
+                    ("define", 2) => format!("{} := {}", a[0], a[1]),
                     ("sqrt", 1) => format!("\\sqrt{{{}}}", a[0]),
+                    ("cbrt", 1) => format!("\\sqrt[3]{{{}}}", a[0]),
+                    ("root", 2) => format!("\\sqrt[{}]{{{}}}", a[0], a[1]),
                     ("abs", 1) => format!("\\left|{}\\right|", a[0]),
+                    ("floor", 1) => format!("\\left\\lfloor {}\\right\\rfloor", a[0]),
+                    ("ceil", 1) => format!("\\left\\lceil {}\\right\\rceil", a[0]),
                     ("exp", 1) => format!("e^{{{}}}", a[0]),
-                    ("quantity", 2) => format!("{}{}", a[0], a[1]),
+                    ("asin" | "acos" | "atan", 1) => format!("\\arc{}\\left({}\\right)", &n[1..], a[0]),
+                    ("log", 2) => format!("\\log_{{{}}}\\left({}\\right)", a[0], a[1]),
+                    ("log", 1) => format!("\\lg\\left({}\\right)", a[0]),
+                    ("log2", 1) => format!("\\log_{{2}}\\left({}\\right)", a[0]),
+                    ("gamma", 1) => format!("\\Gamma\\left({}\\right)", a[0]),
+                    ("nCr", 2) => format!("\\binom{{{}}}{{{}}}", a[0], a[1]),
+                    ("mod", 2) => format!("{} \\bmod {}", p(&l[0], 3), p(&l[1], 3)),
+                    ("quantity", 2) => format!("{}\\,{}", a[0], a[1]),
+                    ("exact" | "decimal", 1) => format!("{} \\;\\to\\; \\text{{{n}}}", a[0]),
+                    ("range", 2) => format!("{} \\ldots {}", a[0], a[1]),
+                    ("index", 2..) => format!("{{{}}}_{{{}}}", a[0], a[1..].join(",")),
+                    ("subst", 3) => format!("\\left.{}\\right|_{{{}={}}}", p(&l[0], 2), a[1], a[2]),
+                    ("determinant", 1) => format!("\\det {}", if l[0].is_matrix() { a[0].clone() } else { p(&l[0], 4) }),
+                    ("invert", 1) => format!("{{{}}}^{{-1}}", p(&l[0], 4)),
+                    ("transpose", 1) => format!("{{{}}}^{{\\mathsf{{T}}}}", p(&l[0], 4)),
                     ("matrix", _) => format!("\\begin{{pmatrix}}{}\\end{{pmatrix}}", l.iter().map(|r| r.parts().iter().map(|e| e.latex()).collect::<Vec<_>>().join(" & ")).collect::<Vec<_>>().join(" \\\\ ")),
                     ("integrate", 2) => format!("\\int {}\\,d{}", p(&l[0], 2), a[1]),
                     ("integrate", 4) => format!("\\int_{{{}}}^{{{}}} {}\\,d{}", a[2], a[3], p(&l[0], 2), a[1]),
                     ("diff", 2) => format!("\\frac{{d}}{{d{}}}{}", a[1], p(&l[0], 2)),
                     ("diff", 3) => format!("\\frac{{d^{{{0}}}}}{{d{1}^{{{0}}}}}{2}", a[2], a[1], p(&l[0], 2)),
                     ("sum" | "product", 4) => format!("\\{}_{{{}={}}}^{{{}}} {}", if &**n == "sum" { "sum" } else { "prod" }, a[1], a[2], a[3], p(&l[0], 2)),
-                    ("limit", 3..) => format!("\\lim_{{{}\\to {}}} {}", a[1], a[2], p(&l[0], 2)),
-                    (n, _) => format!("\\operatorname{{{n}}}\\left({}\\right)", a.join(",")),
+                    ("limit", 3..) => format!("\\lim_{{{}\\to {}{}}} {}", a[1], a[2], match l.get(3) { Some(Sym(s)) if &**s == "left" => "^-", Some(_) => "^+", None => "" }, p(&l[0], 2)),
+                    (n, 1) if LATEX_FUNCTIONS.contains(&n) => format!("\\{n}\\left({}\\right)", a[0]),
+                    (n, _) => {
+                        // Lists inside a function keep their brackets.
+                        let a: Vec<String> = l.iter().zip(a).map(|(e, t)| if matches!(e, List(_)) { format!("\\left({}\\right)", t.replace(",\\quad ", ",\\,")) } else { t }).collect();
+                        let known = n.chars().count() > 1 && !n.contains('_') && n.is_ascii();
+                        format!("{}\\left({}\\right)", if known { format!("\\operatorname{{{n}}}") } else { name_latex(n) }, a.join(",\\,"))
+                    }
                 }
             }
         }
@@ -1216,10 +1252,42 @@ pub fn starts_with_digit(e: &Ex) -> bool {
         _ => false,
     }
 }
+const LATEX_FUNCTIONS: &[&str] = &["sin", "cos", "tan", "cot", "sec", "csc", "sinh", "cosh", "tanh", "ln"];
+fn letter_latex(c: char) -> Option<&'static str> {
+    Some(match c {
+        'α' => "\\alpha", 'β' => "\\beta", 'γ' => "\\gamma", 'δ' => "\\delta", 'ε' => "\\varepsilon", 'ϵ' => "\\epsilon", 'ζ' => "\\zeta", 'η' => "\\eta", 'θ' => "\\theta", 'ϑ' => "\\vartheta",
+        'ι' => "\\iota", 'κ' => "\\kappa", 'λ' => "\\lambda", 'μ' | 'µ' => "\\mu", 'ν' => "\\nu", 'ξ' => "\\xi", 'ο' => "o", 'π' => "\\pi", 'ρ' => "\\rho", 'σ' => "\\sigma", 'ς' => "\\varsigma",
+        'τ' => "\\tau", 'υ' => "\\upsilon", 'φ' => "\\varphi", 'ϕ' => "\\phi", 'χ' => "\\chi", 'ψ' => "\\psi", 'ω' => "\\omega",
+        'Γ' => "\\Gamma", 'Δ' => "\\Delta", 'Θ' => "\\Theta", 'Λ' => "\\Lambda", 'Ξ' => "\\Xi", 'Π' => "\\Pi", 'Σ' => "\\Sigma", 'Υ' => "\\Upsilon", 'Φ' => "\\Phi", 'Ψ' => "\\Psi", 'Ω' => "\\Omega",
+        '∞' => "\\infty", 'ħ' => "\\hbar", 'ℓ' => "\\ell", '∂' => "\\partial", '𝑖' => "i", '𝑒' => "e", '□' => "\\square",
+        '→' => "\\to", '≈' => "\\approx", '≠' => "\\neq", '≤' => "\\leq", '≥' => "\\geq", '×' => "\\times", '·' => "\\cdot", '−' => "-", '√' => "\\surd", '∫' => "\\int", '∑' => "\\sum", '°' => "^\\circ", '²' => "^2", '³' => "^3", '±' => "\\pm",
+        _ => return None,
+    })
+}
+/// Words for LaTeX: its signs lose their meaning, letters of mathematics find their fonts.
+pub fn tex_text(s: &str) -> String {
+    s.chars().map(|c| match c {
+        '\\' => "\\textbackslash{}".into(),
+        '~' => "\\textasciitilde{}".into(),
+        '^' => "\\textasciicircum{}".into(),
+        '{' | '}' | '$' | '&' | '#' | '%' | '_' => format!("\\{c}"),
+        c => letter_latex(c).map_or(c.to_string(), |l| format!("${l}$")),
+    }).collect()
+}
 fn name_latex(s: &str) -> String {
+    let word = |w: &str, below: bool| {
+        let mut c = w.chars();
+        match (c.next(), c.next()) {
+            (Some(one), None) => letter_latex(one).map_or_else(|| if one.is_ascii() { w.into() } else { format!("\\text{{{w}}}") }, String::from),
+            _ if w.chars().all(|c| c.is_ascii_digit()) => w.into(),
+            // k1 as on the screen
+            (Some(one), _) if !below && one.is_alphabetic() && w[one.len_utf8()..].chars().all(|c| c.is_ascii_digit()) => format!("{}_{{{}}}", letter_latex(one).map_or(one.to_string(), String::from), &w[one.len_utf8()..]),
+            _ if w.is_ascii() => format!("\\{}{{{}}}", if below { "mathrm" } else { "mathit" }, w.replace('_', "\\_")),
+            _ => format!("\\text{{{}}}", tex_text(w)),
+        }
+    };
     let (a, b) = s.split_once('_').unwrap_or((s, ""));
-    let a = if a.chars().count() > 1 { format!("\\mathit{{{a}}}") } else { a.to_string() };
-    if b.is_empty() { a } else { format!("{a}_{{{b}}}") }
+    if b.is_empty() { word(a, false) } else { format!("{}_{{{}}}", word(a, false), word(b, true)) }
 }
 /// Derivatives in a differential equation must not be worked out.
 fn all_nouns(e: &Ex) -> String {

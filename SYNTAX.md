@@ -117,6 +117,23 @@ std_p(1, 2, 3)          → sqrt(2)/sqrt(3)  ≈ 0.816496580928
 
 `std` and `var` are those of a sample (n − 1), `std_p` and `var_p` those of all (n). Maxima means the latter by `std`.
 
+## Plots
+
+```numogram
+plot(sin(x), x = 0..2π) → plot: x = 0..6.283, y = -1.14..1.14
+plot(x^2, x = -1..1, y = 0..1) → plot: x = -1..1, y = 0..1
+τ = 2 ms                → 2 ms
+plot(5 V exp(-t/τ), t = 0 s..10 ms) → plot: t = 0 ms..10 ms, y = -0.314 V..5.348 V
+plot((sin(u), d/du sin(u))) → plot: u = -10..10, y = -1.14..1.14
+```
+
+A plot is a line of the sheet and follows the names above it. Without a range x goes from −10 to 10; y is chosen so that the curves fit,
+and a pole does not flatten the rest. Up to five curves; they need the same unit. What needs Maxima, such as `d/dx`, is worked out first.
+
+Pinch or ⌘ scroll zooms around the pointer (with ⌥ only x), dragging moves, a double click goes back. Over the numbers of an
+axis the wheel, two fingers, a pinch or dragging change that axis alone. The curve is computed anew for every
+view, so it stays sharp. A right click writes the view into the line or copies the picture.
+
 ## Read as well
 
 ```numogram
@@ -135,4 +152,4 @@ Where a name means different things to Maxima and to a calculator, the calculato
 
 ## Not there yet
 
-Functions without a name (`x -> x^2`), `map`, `where`, conditions, comparisons, plots. See [VISION.md](VISION.md).
+Functions without a name (`x -> x^2`), `map`, `where`, conditions, comparisons; plots of `x^2 + y^2 = 1`, of points and in 3D. See [VISION.md](VISION.md).

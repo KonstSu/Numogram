@@ -210,6 +210,13 @@ impl Layout<'_> {
                 b.put(at, x + size * 0.12, down);
                 b
             }
+            // Curves are a list with brackets here; elsewhere lists are solutions side by side.
+            ("plot", 1..) if matches!(&a[0], Ex::List(_)) => {
+                let mut a = a.to_vec();
+                if let Ex::List(l) = &a[0] { a[0] = crate::expr::call("", l.clone()) }
+                self.call("plot", &a, size)
+            }
+            ("range", 2) => self.lay(&a[0], size).then(self.sign_text("..", size), size * 0.12).then(self.lay(&a[1], size), size * 0.12),
             // ISO 80000-2: lg to 10, lb to 2, log only with its base
             ("log", 1) => self.applied(self.text("lg", Style::Function, size), &a[0], size),
             ("log2", 1) => self.applied(self.text("lb", Style::Function, size), &a[0], size),

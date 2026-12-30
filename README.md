@@ -28,6 +28,8 @@ The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h ->
   of Maxima with their description, read from the manual that comes with it. Tab takes the entry; arrows and Return
   choose another; Esc closes. The status line shows the arguments of the function at the cursor.
 - **Places to fill** are □. Tab goes to the next one, then out of the brackets. Selected text goes into the first.
+- **Plots**: `plot(sin(x), x = 0..2π)`; pinch or ⌘ scroll zooms, dragging moves, double click resets, right click for more. Over an axis all of this changes only that axis; there no ⌘ is needed.
+- **Always ready**: closing the window hides it, ⌃⌥N shows or hides it from any program. ⌘Q quits. To switch off: menu Numogram.
 - **Panel** (⌘\): symbols, forms, constants, units, functions; ⌘1 to ⌘5, search ⌘F. `\alpha` or a letter and ⌃G give Greek.
 - **Constants** are CODATA 2022 and carry their units: `c_0`, `h_P`, `ħ`, `k_B`, `q_e`, `N_A` … A name of your own hides
   the constant.
@@ -40,7 +42,11 @@ The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h ->
   there is no usable closed form.
 - Click a result to copy it, right click for LaTeX.
 - Functions of Maxima that touch files, the system or its own state are not available, nor are its plots.
-- The sheet is saved while you type, in `~/Library/Application Support/local.numogram`; New Sheet moves the old one to `Sheets` there.
+- The sheet is saved while you type, in `~/Library/Application Support/local.numogram`, also without a file.
+- **Notebooks**: ⌘S saves to a `.numogram` file, plain text with the zoom of the plots as remarks at its end. The dot in the red button
+  means unsaved changes. A sheet that never had a file is kept when another one comes: File, Open Recent, Kept Sheets.
+- **Export** (File): Markdown with formulas for `$$` and plots as PNG, or LaTeX with plots as PDF, in a folder beside the document. Plots
+  have the zoom that they have on the screen. The LaTeX file is complete and goes through pdflatex, xelatex and lualatex.
 
 ## How it is made
 
@@ -52,6 +58,9 @@ The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h ->
 | `src/maxima.rs`, `prelude.mac` | the process: started when first needed, stopped after 2 idle minutes, when its result is no longer wanted, or after 20 s |
 | `src/catalog.rs`, `suggest.rs` | constants, symbols, forms; the reader of Maxima's manual (kept in `manual.txt`); completion |
 | `src/layout.rs`, `ink.rs`, `theme.rs` | formulas as boxes, their drawing, the colours: K-Space (dark) and Paper |
+| `src/plot.rs`, `chart.rs` | formulas as quick programs for f64, sampling, axes; their drawing |
+| `src/notebook.rs` | notebook files, Markdown and LaTeX |
+| `src/hotkey.rs` | ⌃⌥N |
 | `src/app.rs`, `panel.rs`, `bars.rs` | an `NSTextView` with formulas in the place of its text; side panel; status line and list of completions |
 
 Checks of the window (debug build only): `NUMOGRAM_SCRIPT=file` with the commands of `App::step`, `NUMOGRAM_FOLDER` for another
@@ -62,4 +71,4 @@ they nor its code are in here): lines of `CHECK_EVAL`, expression, result with t
 
 The zone in the status line is the one of the numogram: the digits of the last result, summed to one.
 
-Not there yet: plots, Julia.
+Not there yet: Julia.

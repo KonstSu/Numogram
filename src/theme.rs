@@ -35,6 +35,8 @@ pub struct Theme {
     pub question: Rgb,
     pub error: Rgb,
     pub glow: f64,
+    /// Curves of a plot, in this order. Chosen by measured distance, also for colour-blind eyes.
+    pub curves: [Rgb; 5],
 }
 pub const K_SPACE: Theme = Theme {
     name: "K-Space",
@@ -53,6 +55,7 @@ pub const K_SPACE: Theme = Theme {
     question: Rgb(0xFF5CA8, 1.0),
     error: Rgb(0xFF5A5A, 1.0),
     glow: 0.5,
+    curves: [Rgb(0x17B094, 1.0), Rgb(0x6A8CF0, 1.0), Rgb(0xE0508F, 1.0), Rgb(0xC9891F, 1.0), Rgb(0x9A6BE0, 1.0)],
 };
 pub const PAPER: Theme = Theme {
     name: "Paper",
@@ -71,6 +74,7 @@ pub const PAPER: Theme = Theme {
     question: Rgb(0xB3246F, 1.0),
     error: Rgb(0xC5302E, 1.0),
     glow: 0.0,
+    curves: [Rgb(0x0A8A74, 1.0), Rgb(0x2D55C4, 1.0), Rgb(0xC2347D, 1.0), Rgb(0xB87400, 1.0), Rgb(0x7A3FC0, 1.0)],
 };
 pub fn by_name(name: &str) -> Theme {
     if name == PAPER.name { PAPER } else { K_SPACE }

@@ -30,8 +30,8 @@ and the system of computation:
 | A key in a sheet of 500 lines | 30 ms | about 24 ms (debug build) |
 | Memory at rest | 60 MB | 47 MB |
 
-A change that breaks the budget is not finished. To be faster than an empty window, the program has to be there already: staying in the
-background with a key that brings the window (*open*: wanted or not?).
+A change that breaks the budget is not finished. To be faster than an empty window, the program has to be there already: it stays in the
+background when its window closes, and ⌃⌥N brings it back (decided; can be switched off).
 
 ## Cores
 
@@ -72,7 +72,7 @@ The numogram has places for the parts (a proposal for names, not a structure to 
 ## Order of work
 
 1. **Sheet and language** (now): syntax, constants, matrices, the look.
-2. **Plots**: `plot` with ranges and units, drawn by the program itself, live while a value above changes. No core needed.
+2. **Plots** (there: curves with units, zoom, live while a value above changes; no core needed). Next: points, implicit curves, sliders for values.
 3. **Julia as a core**: `dsolve` with numbers where Maxima has no closed form; large matrices.
 4. **Diagrams**: blocks and wires as a view of a system of equations of the sheet, computed by Julia. The text stays the truth, the diagram shows it.
 

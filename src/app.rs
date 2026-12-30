@@ -3,12 +3,16 @@
 use crate::{
     bars::{self, List, Status},
     catalog::{self, Function},
+    chart::{self, Part, Place},
     expr::Ex,
+    hotkey::HotKey,
     ink::*,
     layout::{Block, Layout, Mark, Measure, Style},
     maxima::{self, Maxima, Reply, choices},
+    notebook::{self, Format, Windows},
     panel::{self, Keys, Side},
-    sheet::{Row, Sheet, View, remark},
+    plot::{self, Plot},
+    sheet::{Row, Sheet, View, code, remark},
     suggest,
     theme::{self, Rgb, Theme},
 };
@@ -19,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     time::Instant,
 };
@@ -42,12 +46,19 @@ pub struct Settings {
     tab: usize,
     /// Lines without the cursor as formulas.
     formulas: bool,
+    /// Stays in the background when its window closes, and comes with ⌃⌥N.
+    ready: bool,
+    /// The file of this notebook, and the mark of what was saved there last.
+    file: Option<String>,
+    saved: u64,
+    recent: Vec<String>,
+    windows: Windows,
     answers: BTreeMap<String, String>,
     cache: HashMap<String, Reply>,
 }
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { window: None, digits: 12, size: 15.0, on_top: false, theme: theme::K_SPACE.name.into(), panel: true, tab: 0, formulas: true, answers: BTreeMap::new(), cache: HashMap::new() }
+        Settings { window: None, digits: 12, size: 15.0, on_top: false, theme: theme::K_SPACE.name.into(), panel: true, tab: 0, formulas: true, ready: true, file: None, saved: 0, recent: vec![], windows: Windows::new(), answers: BTreeMap::new(), cache: HashMap::new() }
     }
 }
 
@@ -63,6 +74,7 @@ struct Shown {
     row: Row,
     input: Option<Block>,
     output: Option<Block>,
+    plot: Option<Rc<Plot>>,
     small: Vec<(String, Option<Hit>)>,
     /// The result stands at the right end of the input.
     beside: bool,
@@ -90,7 +102,17 @@ pub struct App {
     /// Lines that hide their text behind a formula.
     dressed: RefCell<Vec<bool>>,
     before_first: Cell<f64>,
+    /// The line being edited and where it ended when the sheet was last laid out.
+    edited: Cell<Option<(usize, f64)>>,
     hits: RefCell<Vec<(NSRect, usize, Hit)>>,
+    /// Plots on the screen; what the mouse made of their windows, by the text of the line.
+    plots: RefCell<Vec<Place>>,
+    windows: RefCell<Windows>,
+    hover: Cell<Option<NSPoint>>,
+    drag: Cell<Option<(usize, Part, NSPoint)>>,
+    /// Whether the running scroll belongs to an axis, and when it last moved.
+    wheel: Cell<Option<(bool, Instant)>>,
+    hotkey: RefCell<Option<HotKey>>,
     copied: Cell<Option<usize>>,
     window: OnceCell<Retained<NSWindow>>,
     view: OnceCell<Retained<Paper>>,
@@ -138,11 +160,45 @@ define_class!(
         fn mouse_down(&self, e: &NSEvent) {
             let p = self.convertPoint_fromView(e.locationInWindow(), None);
             let Some(a) = app() else { return };
-            if a.click(p) { return }
+            if a.click(p) || a.grab(p, e.clickCount()) { return }
             let place = a.place_in_formula(p);
             let _: () = unsafe { msg_send![super(self), mouseDown: e] };
             // A plain click on a formula: the cursor goes to about the same part of the text.
             if let Some(at) = place && selection(self).length == 0 { self.setSelectedRange(NSRange::new(at, 0)) }
+        }
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, e: &NSEvent) {
+            let p = self.convertPoint_fromView(e.locationInWindow(), None);
+            if app().is_some_and(|a| a.drag_to(p)) { return }
+            let _: () = unsafe { msg_send![super(self), mouseDragged: e] };
+        }
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, e: &NSEvent) {
+            if app().is_some_and(|a| a.drag.take().is_some()) { return }
+            let _: () = unsafe { msg_send![super(self), mouseUp: e] };
+        }
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, e: &NSEvent) {
+            let p = self.convertPoint_fromView(e.locationInWindow(), None);
+            if let Some(part) = app().and_then(|a| a.hovers(Some(p))) { return cursor_of(part).set() }
+            let _: () = unsafe { msg_send![super(self), mouseMoved: e] };
+        }
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, e: &NSEvent) {
+            if let Some(a) = app() { let _ = a.hovers(None); }
+            let _: () = unsafe { msg_send![super(self), mouseExited: e] };
+        }
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, e: &NSEvent) {
+            let p = self.convertPoint_fromView(e.locationInWindow(), None);
+            if app().is_some_and(|a| a.wheel(p, e)) { return }
+            let _: () = unsafe { msg_send![super(self), scrollWheel: e] };
+        }
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify(&self, e: &NSEvent) {
+            let p = self.convertPoint_fromView(e.locationInWindow(), None);
+            if app().is_some_and(|a| a.closer(p, (1.0 + e.magnification()).clamp(0.3, 3.0), e.modifierFlags().contains(NSEventModifierFlags::Option))) { return }
+            let _: () = unsafe { msg_send![super(self), magnifyWithEvent: e] };
         }
         #[unsafe(method_id(readablePasteboardTypes))]
         fn readable(&self) -> Retained<NSArray<NSString>> { NSArray::from_slice(&[unsafe { NSPasteboardTypeString }]) }
@@ -170,6 +226,7 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), resetCursorRects] };
             if let Some(a) = app() {
                 for h in a.hits.borrow().iter() { self.addCursorRect_cursor(h.0, &NSCursor::pointingHandCursor()) }
+                for p in a.plots.borrow().iter() { for k in [Part::Field, Part::X, Part::Y] { self.addCursorRect_cursor(p.strip(k), &cursor_of(k)) } }
             }
         }
     }
@@ -178,6 +235,14 @@ define_class!(
 impl Paper {
     fn result_menu(&self, e: &NSEvent) -> Option<Retained<NSMenu>> {
         let p = self.convertPoint_fromView(e.locationInWindow(), None);
+        if let Some(l) = app()?.plots.borrow().iter().find(|l| inside(p, l.outer)) {
+            let m = NSMenu::new(self.mtm());
+            let tag = l.line as isize + 1;
+            item(&m, "Original View", sel!(plotReset:), "", tag);
+            item(&m, "Write This View into the Line", sel!(plotWrite:), "", tag);
+            item(&m, "Copy Picture", sel!(plotCopy:), "", tag);
+            return Some(m);
+        }
         let line = app()?.hits.borrow().iter().find(|h| inside(p, h.0)).map(|h| h.1)?;
         let m = NSMenu::new(self.mtm());
         item(&m, "Copy Result", sel!(copyResult:), "", line as isize + 1);
@@ -210,10 +275,27 @@ define_class!(
         fn away(&self, _: &NSNotification) {
             if let Some(a) = app() { a.save() }
         }
+        #[unsafe(method(application:openURLs:))]
+        fn open_urls(&self, _: &NSApplication, urls: &NSArray<NSURL>) {
+            // By a double click in the Finder; also while the program starts.
+            if let Some(a) = app() && let Some(p) = urls.iter().next().and_then(|u| u.path()) { a.come(); a.open(&p.to_string()) }
+        }
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn reopen(&self, _: &NSApplication, _: bool) -> bool {
+            if let Some(a) = app() { a.come() }
+            false
+        }
         #[unsafe(method(applicationSupportsSecureRestorableState:))]
         fn secure(&self, _: &NSApplication) -> bool { true }
     }
     unsafe impl NSWindowDelegate for Delegate {
+        #[unsafe(method(windowShouldClose:))]
+        fn should_close(&self, _: &NSWindow) -> bool {
+            // Without its key there would be no quick way back.
+            let stays = app().filter(|a| a.hotkey.borrow().is_some());
+            if let Some(a) = &stays { a.go() }
+            stays.is_none()
+        }
         #[unsafe(method(windowDidResize:))]
         fn resized(&self, _: &NSNotification) {
             if let Some(a) = app() { a.hide_list(); a.place() }
@@ -271,6 +353,27 @@ define_class!(
         #[unsafe(method(copyResult:))]
         fn copy_result(&self, s: &NSMenuItem) {
             if let Some(a) = app() { a.copy(a.line_of(s.tag()), false) }
+        }
+        #[unsafe(method(plotReset:))]
+        fn plot_reset(&self, s: &NSMenuItem) {
+            if let Some(a) = app() { a.original(s.tag() as usize - 1) }
+        }
+        #[unsafe(method(plotWrite:))]
+        fn plot_write(&self, s: &NSMenuItem) {
+            if let Some(a) = app() { a.write_window(s.tag() as usize - 1) }
+        }
+        #[unsafe(method(plotCopy:))]
+        fn plot_copy(&self, s: &NSMenuItem) {
+            if let Some(a) = app() { a.copy_plot(s.tag() as usize - 1) }
+        }
+        #[unsafe(method(stayReady:))]
+        fn stay_ready(&self, _: &NSMenuItem) {
+            if let Some(a) = app() {
+                let on = a.hotkey.borrow().is_none();
+                a.settings.borrow_mut().ready = on;
+                a.make_ready();
+                if on && a.hotkey.borrow().is_none() { a.alert("⌃⌥N is taken", "Another program uses this key. Numogram quits when its window closes, as before.") }
+            }
         }
         #[unsafe(method(copyLatex:))]
         fn copy_latex(&self, s: &NSMenuItem) {
@@ -340,33 +443,46 @@ define_class!(
         }
         #[unsafe(method(newSheet:))]
         fn new_sheet(&self, _: &NSMenuItem) {
-            if let Some(a) = app() && a.archive() { a.replace("") }
+            if let Some(a) = app() && a.leave() { a.load("", None) }
         }
         #[unsafe(method(examples:))]
         fn examples(&self, _: &NSMenuItem) {
-            if let Some(a) = app() && a.archive() { a.replace(EXAMPLES) }
+            if let Some(a) = app() && a.leave() { a.load(EXAMPLES, None) }
         }
         #[unsafe(method(openSheet:))]
         fn open_sheet(&self, _: &NSMenuItem) {
             let Some(a) = app() else { return };
             let p = NSOpenPanel::openPanel(self.mtm());
+            if p.runModal() == NSModalResponseOK && let Some(path) = p.URL().and_then(|u| u.path()) { a.open(&path.to_string()) }
+        }
+        #[unsafe(method(openRecent:))]
+        fn open_recent(&self, s: &NSMenuItem) {
+            let Some(a) = app() else { return };
+            let path = a.settings.borrow().recent.get(s.tag() as usize).cloned();
+            if let Some(p) = path { a.open(&p) }
+        }
+        #[unsafe(method(openOld:))]
+        fn open_old(&self, _: &NSMenuItem) {
+            let Some(a) = app() else { return };
+            let p = NSOpenPanel::openPanel(self.mtm());
             let old = a.folder.join("Sheets");
             if old.is_dir() { p.setDirectoryURL(Some(&NSURL::fileURLWithPath(&NSString::from_str(&old.to_string_lossy())))) }
-            if p.runModal() != NSModalResponseOK { return }
-            let Some(path) = p.URL().and_then(|u| u.path()) else { return };
-            match std::fs::read_to_string(path.to_string()) {
-                Ok(t) => if a.archive() { a.replace(&t.replace("\r\n", "\n")) },
-                Err(e) => a.alert("This file cannot be opened", &e.to_string()),
-            }
+            if p.runModal() == NSModalResponseOK && let Some(path) = p.URL().and_then(|u| u.path()) { a.open(&path.to_string()) }
         }
-        #[unsafe(method(saveCopy:))]
-        fn save_copy(&self, _: &NSMenuItem) {
+        #[unsafe(method(saveSheet:))]
+        fn save_sheet(&self, _: &NSMenuItem) {
+            if let Some(a) = app() { a.save_file(false); }
+        }
+        #[unsafe(method(saveSheetAs:))]
+        fn save_sheet_as(&self, _: &NSMenuItem) {
+            if let Some(a) = app() { a.save_file(true); }
+        }
+        #[unsafe(method(exportSheet:))]
+        fn export_sheet(&self, s: &NSMenuItem) {
             let Some(a) = app() else { return };
-            let p = NSSavePanel::savePanel(self.mtm());
-            p.setNameFieldStringValue(&NSString::from_str("Sheet.txt"));
-            if p.runModal() != NSModalResponseOK { return }
-            let Some(path) = p.URL().and_then(|u| u.path()) else { return };
-            if let Err(e) = std::fs::write(path.to_string(), a.text()) { a.alert("The sheet was not saved", &e.to_string()) }
+            let format = if s.tag() == 0 { Format::Markdown } else { Format::Latex };
+            if a.busy() { return a.alert("Maxima is still at work", "Export again when all results are there.") }
+            if let Some(path) = a.ask_path("Export", &a.name(), format.extension()) { a.export(&path, format) }
         }
         #[unsafe(method(validateMenuItem:))]
         fn validate(&self, i: &NSMenuItem) -> bool {
@@ -398,6 +514,14 @@ fn may_change(v: &NSTextView, r: NSRange, s: Option<&NSString>) -> bool {
     unsafe { v.insertText_replacementRange(&NSString::from_str(&format!("ans {s} ")), r) };
     false
 }
+/// The new window for one axis, the old one for the other.
+fn only(part: Part, old: plot::Window, new: plot::Window) -> plot::Window {
+    match part { Part::Field => new, Part::X => [new[0], new[1], old[2], old[3]], Part::Y => [old[0], old[1], new[2], new[3]] }
+}
+#[allow(deprecated)]
+fn cursor_of(part: Part) -> Retained<NSCursor> {
+    match part { Part::Field => NSCursor::crosshairCursor(), Part::X => NSCursor::resizeLeftRightCursor(), Part::Y => NSCursor::resizeUpDownCursor() }
+}
 fn validate(i: &NSMenuItem) -> bool {
     let Some(a) = app() else { return false };
     let on = |yes: bool| i.setState(if yes { NSControlStateValueOn } else { NSControlStateValueOff });
@@ -405,6 +529,7 @@ fn validate(i: &NSMenuItem) -> bool {
         Some(s) if s == sel!(digits:) => on(a.settings.borrow().digits == i.tag() as usize),
         Some(s) if s == sel!(onTop:) => on(a.settings.borrow().on_top),
         Some(s) if s == sel!(theme:) => on(a.settings.borrow().theme == i.title().to_string()),
+        Some(s) if s == sel!(stayReady:) => on(a.hotkey.borrow().is_some()),
         Some(s) if s == sel!(formulas:) => on(a.settings.borrow().formulas),
         Some(s) if s == sel!(togglePanel:) => on(a.settings.borrow().panel),
         Some(s) if s == sel!(copyResult:) || s == sel!(copyLatex:) => return a.shown.borrow().get(a.line_of(i.tag())).is_some_and(|s| s.row.result.is_some()),
@@ -434,6 +559,7 @@ impl App {
         self.refresh();
         time("results", t);
         self.save_text();
+        self.show_name();
         if self.typing.replace(false) { self.suggest() } else { self.hide_list() }
         self.hint();
         time("all of a change", t);
@@ -452,6 +578,7 @@ impl App {
         (s.answers, s.cache) = (sheet.answers.clone(), sheet.cache.clone());
         // What failed for want of Maxima or of time deserves another try.
         s.cache.retain(|_, r| !matches!(r, Reply::Failed(_)));
+        s.windows = self.used_windows();
         let f = self.window.get().unwrap().frame();
         s.window = Some([f.origin.x, f.origin.y, f.size.width, f.size.height]);
         let new = self.folder.join("settings.new");
@@ -471,6 +598,148 @@ impl App {
                 self.alert("The old sheet could not be kept", &e.to_string());
                 false
             }
+        }
+    }
+    // ---- notebooks as files
+    fn used_windows(&self) -> Windows {
+        let text = self.text();
+        self.windows.borrow().iter().filter(|(k, _)| text.split('\n').any(|l| code(l) == k.as_str())).map(|(k, w)| (k.clone(), *w)).collect()
+    }
+    fn contents(&self) -> String {
+        notebook::to_file(&self.text(), &self.windows.borrow())
+    }
+    fn name(&self) -> String {
+        self.settings.borrow().file.as_ref().and_then(|f| Path::new(f).file_stem()).map_or("Notebook".into(), |s| s.to_string_lossy().into_owned())
+    }
+    fn changed_since_saved(&self) -> bool {
+        let s = self.settings.borrow();
+        s.file.is_some() && s.saved != notebook::mark(&self.contents())
+    }
+    /// Name and state of the file in the title.
+    fn show_name(&self) {
+        let Some(w) = self.window.get() else { return };
+        let title = if self.settings.borrow().file.is_some() { self.name() } else { "Numogram".into() };
+        if w.title().to_string() != title { w.setTitle(&NSString::from_str(&title)) }
+        let edited = self.changed_since_saved();
+        if w.isDocumentEdited() != edited { w.setDocumentEdited(edited) }
+    }
+    /// Before another sheet comes: true if this one is safe or not wanted.
+    fn leave(&self) -> bool {
+        if self.settings.borrow().file.is_none() { return self.archive() }
+        if !self.changed_since_saved() { return true }
+        let a = NSAlert::new(self.view().mtm());
+        a.setMessageText(&NSString::from_str(&format!("Save the changes in “{}”?", self.name())));
+        for b in ["Save", "Cancel", "Don’t Save"] { a.addButtonWithTitle(&NSString::from_str(b)); }
+        match a.runModal() {
+            r if r == NSAlertFirstButtonReturn => self.save_file(false),
+            r if r == NSAlertThirdButtonReturn => self.archive(),
+            _ => false,
+        }
+    }
+    fn load(&self, contents: &str, file: Option<String>) {
+        let (text, windows) = notebook::from_file(contents);
+        *self.windows.borrow_mut() = windows;
+        let named = file.is_some();
+        self.settings.borrow_mut().file = file;
+        self.replace(&text);
+        // The text view may have changed a sign; what it holds now counts as saved.
+        if named { self.now_saved() }
+        self.save();
+    }
+    fn now_saved(&self) {
+        let mark = notebook::mark(&self.contents());
+        {
+            let mut s = self.settings.borrow_mut();
+            s.saved = mark;
+            if let Some(f) = s.file.clone() {
+                s.recent.retain(|r| *r != f);
+                s.recent.insert(0, f);
+                s.recent.truncate(10);
+            }
+        }
+        self.show_name();
+        self.fill_recent();
+    }
+    pub fn open(&self, path: &str) {
+        let read = std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| String::from_utf8(b).map_err(|_| "It is not a text.".into()));
+        match read {
+            Err(e) => self.alert("This file cannot be opened", &e),
+            Ok(t) => if self.leave() {
+                // Kept sheets are copies: they open without a name.
+                let kept = Path::new(path).starts_with(self.folder.join("Sheets"));
+                self.load(&t, if kept { None } else { Some(path.into()) });
+            }
+        }
+    }
+    fn ask_path(&self, title: &str, name: &str, extension: &str) -> Option<String> {
+        let p = NSSavePanel::savePanel(self.view().mtm());
+        p.setTitle(Some(&NSString::from_str(title)));
+        // The panel adds the ending itself, so that it can also ask before it replaces a file.
+        #[allow(deprecated)]
+        p.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[NSString::from_str(extension)])));
+        p.setExtensionHidden(false);
+        p.setNameFieldStringValue(&NSString::from_str(&format!("{name}.{extension}")));
+        if p.runModal() != NSModalResponseOK { return None }
+        p.URL().and_then(|u| u.path()).map(|p| p.to_string())
+    }
+    fn save_file(&self, elsewhere: bool) -> bool {
+        let old = self.settings.borrow().file.clone().filter(|_| !elsewhere);
+        let Some(path) = old.clone().or_else(|| self.ask_path("Save Notebook", &self.name(), "numogram")) else { return false };
+        // Another program may have written the file since.
+        if old.is_some() && let Ok(there) = std::fs::read_to_string(&path) && let (t, w) = notebook::from_file(&there) && let there = notebook::to_file(&t, &w) && notebook::mark(&there) != self.settings.borrow().saved && there != self.contents() {
+            let a = NSAlert::new(self.view().mtm());
+            a.setMessageText(&NSString::from_str(&format!("“{}” was changed outside of Numogram", self.name())));
+            a.setInformativeText(&NSString::from_str("Replacing it loses those changes."));
+            for b in ["Cancel", "Replace"] { a.addButtonWithTitle(&NSString::from_str(b)); }
+            if a.runModal() != NSAlertSecondButtonReturn { return false }
+        }
+        self.save_to(&path)
+    }
+    fn save_to(&self, path: &str) -> bool {
+        if let Err(e) = std::fs::write(path, self.contents()) {
+            self.alert("The notebook was not saved", &e.to_string());
+            return false;
+        }
+        self.settings.borrow_mut().file = Some(path.into());
+        self.now_saved();
+        self.save();
+        true
+    }
+    fn fill_recent(&self) {
+        let ns = NSApplication::sharedApplication(self.view().mtm());
+        let Some(m) = ns.mainMenu().and_then(|m| m.itemAtIndex(1)).and_then(|i| i.submenu()).and_then(|m| m.itemWithTitle(&NSString::from_str("Open Recent"))).and_then(|i| i.submenu()) else { return };
+        m.removeAllItems();
+        for (i, f) in self.settings.borrow().recent.iter().enumerate() { item(&m, &Path::new(f).file_stem().unwrap_or_default().to_string_lossy(), sel!(openRecent:), "", i as isize) }
+        line_between(&m);
+        item(&m, "Kept Sheets…", sel!(openOld:), "", 0);
+    }
+    fn busy(&self) -> bool {
+        self.shown.borrow().iter().any(|s| s.row.view == View::Pending)
+    }
+    fn export(&self, path: &str, format: Format) {
+        let file = Path::new(path);
+        let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+        let folder = notebook::folder(&stem);
+        let text = self.text();
+        let rows: Vec<Row> = self.shown.borrow().iter().map(|s| s.row.clone()).collect();
+        let (document, plots) = notebook::export(&text, &rows, format, &folder);
+        let result = (|| {
+            let to = file.with_file_name(&folder);
+            if !plots.is_empty() { std::fs::create_dir_all(&to)? }
+            let v = self.view();
+            let width = v.bounds().size.width - GUTTER - RIGHT;
+            let shape = chart::height(width, self.settings.borrow().size) / width;
+            for (n, line) in plots.iter().enumerate() {
+                let View::Plot(p) = &rows[*line].view else { continue };
+                let window = text.split('\n').nth(*line).and_then(|l| self.windows.borrow().get(code(l)).copied()).unwrap_or(p.window);
+                let data = chart::printed(p, window, shape, format == Format::Latex, v.mtm()).ok_or_else(|| std::io::Error::other("A plot could not be drawn"))?;
+                std::fs::write(to.join(format!("plot-{}.{}", n + 1, format.picture())), data.to_vec())?;
+            }
+            std::fs::write(file, document)
+        })();
+        match result {
+            Err(e) => self.alert("The export failed", &e.to_string()),
+            Ok(()) => self.say(Some(("exported".into(), format!("{}{}", file.file_name().unwrap_or_default().to_string_lossy(), match plots.len() { 0 => String::new(), 1 => format!(" and 1 plot in {folder}"), n => format!(" and {n} plots in {folder}") })))),
         }
     }
     fn replace(&self, text: &str) {
@@ -504,8 +773,14 @@ impl App {
             let before = old.next();
             let born = before.as_ref().and_then(|b| if b.row.view == View::Pending && row.result.is_some() && !calm { fresh = true; Some(Instant::now()) } else { b.born });
             // The last result stays, faint, until the new one is there.
+            // So does the last plot while its line is being typed.
+            let plot = match &row.view {
+                View::Plot(p) => Some(p.clone()),
+                View::Pending | View::Error(_, true) => before.as_ref().and_then(|b| b.plot.clone()),
+                _ => None,
+            };
             let output = if row.view == View::Pending { before.and_then(|b| b.output) } else { None };
-            Shown { row, input: None, output, small: vec![], beside: false, up: 0.0, down: 0.0, total: 0.0, born }
+            Shown { row, input: None, output, plot, small: vec![], beside: false, up: 0.0, down: 0.0, total: 0.0, born }
         }).collect();
         *self.shown.borrow_mut() = new;
         self.arrange();
@@ -601,6 +876,7 @@ impl App {
                         s.down = s.down.max(b.down + pad * 1.5);
                     }
                     Some(b) => under += b.height() + size * 1.15,
+                    None if s.plot.is_some() => under += chart::height(width, size) + size * 0.8,
                     None if s.row.view == View::Pending => under += size * 1.7,
                     _ => {}
                 }
@@ -613,9 +889,13 @@ impl App {
         }
         drop(shown);
         self.find_bases(&manager);
+        self.reach();
         time("  bases", t);
         self.dress(true);
         time("  dress", t);
+        self.hits.borrow_mut().clear();
+        self.plots.borrow_mut().clear();
+        if self.hover.take().is_some() { self.hint() }
         v.setNeedsDisplay(true);
     }
     /// Space around the lines, only where something changed.
@@ -676,6 +956,35 @@ impl App {
             at += n + 1;
         }
         *self.bases.borrow_mut() = new;
+    }
+    /// Where a line ends with everything that stands below it.
+    fn foot(&self, line: usize) -> Option<f64> {
+        let shown = self.shown.borrow();
+        let s = shown.get(line)?;
+        Some(self.bases.borrow().get(line)? + s.total - s.up)
+    }
+    /// Makes the sheet long enough for its last line. The text system leaves out the space
+    /// below the last paragraph, and that is where its plot or result stands.
+    fn reach(&self) {
+        let (v, Some(scroll)) = (self.view(), self.scroll.get()) else { return };
+        let seen = scroll.contentSize();
+        let foot = self.bases.borrow().len().checked_sub(1).and_then(|i| self.foot(i)).unwrap_or(0.0);
+        let least = NSSize::new(seen.width.min(v.minSize().width), seen.height.max((foot + TOP).ceil()));
+        if v.minSize() != least { v.setMinSize(least) }
+        v.sizeToFit();
+        // What has just grown under the line being typed comes into sight, if the line itself is in sight.
+        let line = *self.active().start();
+        let grown = self.foot(line).map(|f| (line, f));
+        let before = self.edited.replace(grown);
+        if let (Some((l, f)), Some((k, old))) = (grown, before) && l == k && f > old + 1.0 {
+            let base = self.bases.borrow()[l];
+            let clip = scroll.contentView().bounds();
+            if base > clip.origin.y && base < clip.origin.y + clip.size.height {
+                let top = base - self.shown.borrow()[l].up;
+                let tall = (f - top + 12.0).min(clip.size.height);
+                v.scrollRectToVisible(rect(0.0, top, 1.0, tall));
+            }
+        }
     }
     /// Lines that the cursor or the selection touches; they show their text.
     fn active(&self) -> std::ops::RangeInclusive<usize> {
@@ -771,7 +1080,9 @@ impl App {
                 if s.row.result.is_some() { hits.push((r, i, Hit::Copy)) }
             }
         }
-        self.hits.borrow_mut().retain(|h| h.2 != Hit::Copy);
+        // Only what is drawn again is found again.
+        let again = |i: usize| shown.get(i).zip(bases.get(i)).is_none_or(|(s, b)| b - s.up <= y1 && b - s.up + s.total >= dirty.origin.y);
+        self.hits.borrow_mut().retain(|h| h.2 != Hit::Copy || !again(h.1));
         self.hits.borrow_mut().extend(hits);
     }
     /// Where the result of a line stands.
@@ -797,7 +1108,7 @@ impl App {
         let width = v.bounds().size.width;
         let small = NSFont::systemFontOfSize(size * 0.78);
         let number = mono(size * 0.66);
-        let mut hits: Vec<_> = self.hits.borrow().iter().filter(|h| h.2 == Hit::Copy).cloned().collect();
+        let mut hits: Vec<_> = self.hits.borrow().iter().filter(|h| h.2 == Hit::Copy || shown.get(h.1).zip(bases.get(h.1)).is_some_and(|(s, b)| b - s.up > dirty.origin.y + dirty.size.height || b - s.up + s.total < dirty.origin.y)).cloned().collect();
         let beat = (self.started.elapsed().as_millis() / 60) as u64;
         for (i, ((line, s), base)) in text.split('\n').zip(shown.iter()).zip(bases.iter()).enumerate() {
             let base = *base;
@@ -866,6 +1177,16 @@ impl App {
                         write("COPIED", &number, t.question, cx, y);
                     }
                 }
+            } else if let Some(p) = &s.plot {
+                let key = code(line);
+                let window = self.windows.borrow().get(key).copied().unwrap_or(p.window);
+                let w = width - GUTTER - RIGHT;
+                let outer = rect(GUTTER, base + s.down, w, chart::height(w, size));
+                let look = chart::Look { t: &t, fonts: &fonts, size, hover: self.hover.get(), faint: !matches!(s.row.view, View::Plot(_)) };
+                let place = chart::draw(i, key, p, window, outer, &look);
+                let mut plots = self.plots.borrow_mut();
+                plots.retain(|o| o.line != i);
+                plots.push(place);
             } else if s.row.view == View::Pending && self.waiting.get().is_some_and(|w| w.elapsed().as_millis() > 90) {
                 write(&bars::noise_line(beat + i as u64 * 7, 9), &mono(size * 0.9), t.signal.fade(0.45), GUTTER + 4.0, base + s.down + size * 0.9);
             }
@@ -925,6 +1246,142 @@ impl App {
         }
         true
     }
+    // ---- plots under the mouse
+    fn plot_at(&self, p: NSPoint) -> Option<Place> {
+        self.plots.borrow().iter().find(|l| l.part(p).is_some()).cloned()
+    }
+    fn plot_of(&self, line: usize) -> Option<Place> {
+        self.plots.borrow().iter().find(|l| l.line == line).cloned()
+    }
+    fn look_at(&self, place: &Place, w: plot::Window) {
+        self.windows.borrow_mut().insert(place.code.clone(), w);
+        // The mouse may ask again before the next picture.
+        for l in self.plots.borrow_mut().iter_mut().filter(|l| l.code == place.code) {
+            l.window = w;
+            self.view().setNeedsDisplayInRect(l.outer);
+        }
+        self.show_name();
+    }
+    fn original(&self, line: usize) {
+        let Some(l) = self.plot_of(line) else { return };
+        self.look_at(&l, l.plot.window);
+        self.windows.borrow_mut().remove(&l.code);
+        self.show_name();
+    }
+    fn grab(&self, p: NSPoint, clicks: isize) -> bool {
+        let Some(l) = self.plot_at(p) else { return false };
+        let part = l.part(p).unwrap_or(Part::Field);
+        match (clicks, part) {
+            (2, Part::Field) => self.original(l.line),
+            (2, part) => self.look_at(&l, only(part, l.window, l.plot.window)),
+            _ => self.drag.set(Some((l.line, part, p))),
+        }
+        true
+    }
+    fn drag_to(&self, p: NSPoint) -> bool {
+        let Some((line, part, from)) = self.drag.get() else { return false };
+        if let Some(l) = self.plot_of(line) {
+            self.look_at(&l, only(part, l.window, l.moved(p.x - from.x, p.y - from.y)));
+            self.hover.set(Some(p));
+            self.drag.set(Some((line, part, p)));
+        }
+        true
+    }
+    fn closer(&self, p: NSPoint, k: f64, only_x: bool) -> bool {
+        let Some(l) = self.plot_at(p) else { return false };
+        let (x, y) = l.at(p);
+        let (kx, ky) = match l.part(p) { Some(Part::X) => (k, 1.0), Some(Part::Y) => (1.0, k), _ => (k, if only_x { 1.0 } else { k }) };
+        if let Some(w) = Plot::zoomed(&l.window, x, y, kx, ky) { self.look_at(&l, w) }
+        true
+    }
+    /// Wheel or two fingers. Over the numbers of an axis they work on it; elsewhere they scroll the sheet, with ⌘ they zoom.
+    fn wheel(&self, p: NSPoint, e: &NSEvent) -> bool {
+        let keys = e.modifierFlags();
+        let command = keys.contains(NSEventModifierFlags::Command);
+        let part = self.plot_at(p).and_then(|l| l.part(p));
+        // A scroll keeps its meaning to its end: an axis that comes under the pointer must not catch the sheet.
+        let begins = e.phase().contains(NSEventPhase::Began) || self.wheel.get().is_none_or(|w| w.1.elapsed().as_millis() > 350);
+        let ours = if begins { part.is_some_and(|k| k != Part::Field || command) } else { self.wheel.get().is_some_and(|w| w.0) };
+        self.wheel.set(Some((ours, Instant::now())));
+        if !ours { return false }
+        // No gliding on after the fingers have left.
+        if !e.momentumPhase().is_empty() { return true }
+        let (dx, dy) = (e.scrollingDeltaX(), e.scrollingDeltaY());
+        if part == Some(Part::X) && dx.abs() > dy.abs() {
+            if let Some(l) = self.plot_at(p) { self.look_at(&l, l.moved(dx, 0.0)) }
+            return true;
+        }
+        let k = (dy * if e.hasPreciseScrollingDeltas() { 0.006 } else { 0.12 }).clamp(-0.7, 0.7).exp();
+        self.closer(p, k, keys.contains(NSEventModifierFlags::Option));
+        true
+    }
+    /// The part of a plot under the pointer.
+    fn hovers(&self, p: Option<NSPoint>) -> Option<Part> {
+        let now = p.and_then(|p| self.plot_at(p));
+        let old = self.hover.replace(p.filter(|_| now.is_some()));
+        let before = old.and_then(|p| self.plot_at(p));
+        let part = |l: &Option<Place>, p: Option<NSPoint>| l.as_ref().zip(p).and_then(|(l, p)| l.part(p));
+        let (here, there) = (part(&now, p), part(&before, old));
+        for l in [&now, &before].into_iter().flatten() { self.view().setNeedsDisplayInRect(l.outer) }
+        if here != there {
+            let say = |name: &str, text: &str| self.say(Some((name.into(), text.into())));
+            match here {
+                Some(Part::Field) => say("plot", "pinch or ⌘ scroll zooms, ⌥ only x · drag moves · double click: original view"),
+                Some(Part::X) => say("axis x", "scroll or pinch zooms x · drag or swipe moves it · double click: original range"),
+                Some(Part::Y) => say("axis y", "scroll or pinch zooms y · drag moves it · double click: original range"),
+                None => self.hint(),
+            }
+        }
+        here
+    }
+    fn write_window(&self, line: usize) {
+        let Some(l) = self.plot_of(line) else { return };
+        let text = self.text();
+        let Some(old) = text.split('\n').nth(line) else { return };
+        let Some(new) = plot::with_arguments(old, &l.plot.arguments(&l.window)) else { return };
+        let at = text.split('\n').take(line).map(|t| units(t) + 1).sum();
+        self.put(&new, NSRange::new(at, units(old)));
+    }
+    fn copy_plot(&self, line: usize) {
+        let Some(l) = self.plot_of(line) else { return };
+        self.hovers(None);
+        let v = self.view();
+        let Some(rep) = v.bitmapImageRepForCachingDisplayInRect(l.outer) else { return };
+        v.cacheDisplayInRect_toBitmapImageRep(l.outer, &rep);
+        // SAFETY: no properties are needed for PNG
+        let Some(png) = (unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }) else { return };
+        let b = NSPasteboard::generalPasteboard();
+        b.clearContents();
+        b.setData_forType(Some(&png), unsafe { NSPasteboardTypePNG });
+    }
+
+    // ---- always ready
+    fn make_ready(&self) {
+        let on = self.settings.borrow().ready;
+        // Given back first: the same key cannot be taken twice.
+        self.hotkey.take();
+        if on { *self.hotkey.borrow_mut() = HotKey::new() }
+    }
+    fn go(&self) {
+        self.save();
+        self.hide_list();
+        NSApplication::sharedApplication(self.view().mtm()).hide(None);
+    }
+    fn come(&self) {
+        let ns = NSApplication::sharedApplication(self.view().mtm());
+        ns.unhide(None);
+        let w = self.window.get().unwrap();
+        if w.isMiniaturized() { w.deminiaturize(None) }
+        w.makeKeyAndOrderFront(None);
+        #[allow(deprecated)]
+        ns.activateIgnoringOtherApps(true);
+    }
+    /// ⌃⌥N
+    pub fn called(&self) {
+        let ns = NSApplication::sharedApplication(self.view().mtm());
+        if ns.isActive() && self.window.get().unwrap().isVisible() { self.go() } else { self.come() }
+    }
+
     /// The tag of a menu item: a line counted from one, or 0 for the line of the cursor.
     fn line_of(&self, tag: isize) -> usize {
         if tag > 0 { return tag as usize - 1 }
@@ -1239,6 +1696,52 @@ impl App {
                 w.sendEvent(&event(NSEventType::LeftMouseDown));
                 println!("cursor {:?}", selection(v));
             }
+            // Events for the view, as an inactive window would swallow them: hover line x y, drag line x y dx dy, double line x y; x and y from 0 to 1 in the field of the plot
+            "hover" | "drag" | "double" => {
+                let mut n: Vec<f64> = rest.split(' ').map(|n| n.parse().unwrap()).collect();
+                let w = self.window.get().unwrap();
+                let high = w.contentView().unwrap().bounds().size.height;
+                let f = self.plot_of(n.remove(0) as usize).unwrap().field;
+                let p = v.convertPoint_toView(NSPoint::new(f.origin.x + f.size.width * n[0], f.origin.y + f.size.height * n[1]), None);
+                (n[0], n[1]) = (p.x, high - p.y);
+                let send = |t, x: f64, y: f64, clicks| { let e = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(t, NSPoint::new(x, high - y), NSEventModifierFlags::empty(), 0.0, w.windowNumber(), None, 0, clicks, 1.0).unwrap(); match t { NSEventType::LeftMouseDown => v.mouseDown(&e), NSEventType::LeftMouseUp => v.mouseUp(&e), _ => v.mouseDragged(&e) } };
+                if word == "hover" { v.mouseMoved(&NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(NSEventType::MouseMoved, NSPoint::new(n[0], high - n[1]), NSEventModifierFlags::empty(), 0.0, w.windowNumber(), None, 0, 0, 0.0).unwrap()) }
+                if word == "drag" {
+                    send(NSEventType::LeftMouseDown, n[0], n[1], 1);
+                    for k in 1..=10 { send(NSEventType::LeftMouseDragged, n[0] + n[2] * k as f64 / 10.0, n[1] + n[3] * k as f64 / 10.0, 1) }
+                    send(NSEventType::LeftMouseUp, n[0] + n[2], n[1] + n[3], 1);
+                }
+                if word == "double" { send(NSEventType::LeftMouseDown, n[0], n[1], 2); send(NSEventType::LeftMouseUp, n[0], n[1], 2) }
+            }
+            // A wheel without phases: scroll line x y dx dy
+            "scroll" => {
+                let n: Vec<f64> = rest.split(' ').map(|n| n.parse().unwrap()).collect();
+                let f = self.plot_of(n[0] as usize).unwrap().field;
+                let p = NSPoint::new(f.origin.x + f.size.width * n[1], f.origin.y + f.size.height * n[2]);
+                let e = objc2_core_graphics::CGEvent::new_scroll_wheel_event2(None, objc2_core_graphics::CGScrollEventUnit::Pixel, 2, n[4] as i32, n[3] as i32, 0).unwrap();
+                println!("scroll {}", self.wheel(p, &NSEvent::eventWithCGEvent(&e).unwrap()));
+            }
+            "closer" => {
+                let n: Vec<f64> = rest.split(' ').map(|n| n.parse().unwrap()).collect();
+                let l = self.plot_of(n[0] as usize).unwrap();
+                let p = NSPoint::new(l.field.origin.x + l.field.size.width * n[2], l.field.origin.y + l.field.size.height * n[3]);
+                println!("closer {}", self.closer(p, n[1], false));
+            }
+            "ready" => { self.settings.borrow_mut().ready = rest == "on"; self.make_ready(); println!("key taken {}", self.hotkey.borrow().is_some()) }
+            "saveto" => println!("saved {} title {:?}", self.save_to(rest), self.window.get().unwrap().title()),
+            "open" => { self.open(rest); println!("title {:?} edited {}", self.window.get().unwrap().title(), self.window.get().unwrap().isDocumentEdited()) }
+            "export" => self.export(rest, if rest.ends_with(".md") { Format::Markdown } else { Format::Latex }),
+            "called" => self.called(),
+            "close" => self.window.get().unwrap().performClose(None),
+            "bottom" => {
+                // How far the sheet goes, how far its last line goes, and what the window shows of it.
+                let clip = self.scroll.get().unwrap().contentView().bounds();
+                println!("sheet {:.0} last line {:.0} seen {:.0}..{:.0}", v.frame().size.height, self.foot(self.shown.borrow().len() - 1).unwrap_or(0.0), clip.origin.y, clip.origin.y + clip.size.height);
+            }
+            "state" => println!("hidden {} active {}", NSApplication::sharedApplication(v.mtm()).isHidden(), NSApplication::sharedApplication(v.mtm()).isActive()),
+            "write" => self.write_window(rest.parse().unwrap()),
+            "copyplot" => { self.copy_plot(rest.parse().unwrap()); println!("png {:?}", NSPasteboard::generalPasteboard().dataForType(unsafe { NSPasteboardTypePNG }).map(|d| d.len())) }
+            "windows" => for l in self.plots.borrow().iter() { println!("{} {:?} at {:?}", l.line, l.window, l.field) },
             "tab" => self.tab(rest.parse().unwrap()),
             "panel" => self.toggle_panel(),
             "theme" => { self.settings.borrow_mut().theme = rest.into(); self.wear() }
@@ -1293,6 +1796,9 @@ fn item(m: &NSMenu, title: &str, action: Sel, key: &str, tag: isize) {
     let i = unsafe { m.addItemWithTitle_action_keyEquivalent(&NSString::from_str(title), Some(action), &NSString::from_str(key)) };
     i.setTag(tag);
 }
+fn line_between(m: &NSMenu) {
+    m.addItem(&NSMenuItem::separatorItem(m.mtm()));
+}
 fn menus(mtm: MainThreadMarker) -> Retained<NSMenu> {
     let bar = NSMenu::new(mtm);
     let menu = |title: &str| {
@@ -1306,12 +1812,23 @@ fn menus(mtm: MainThreadMarker) -> Retained<NSMenu> {
     let m = menu("Numogram");
     item(&m, "About Numogram", sel!(orderFrontStandardAboutPanel:), "", 0);
     line(&m);
+    item(&m, "Stay Ready, Call with ⌃⌥N", sel!(stayReady:), "", 0);
+    line(&m);
     item(&m, "Hide Numogram", sel!(hide:), "h", 0);
     item(&m, "Quit Numogram", sel!(terminate:), "q", 0);
     let m = menu("File");
-    item(&m, "New Sheet", sel!(newSheet:), "n", 0);
+    item(&m, "New Notebook", sel!(newSheet:), "n", 0);
     item(&m, "Open…", sel!(openSheet:), "o", 0);
-    item(&m, "Save a Copy…", sel!(saveCopy:), "S", 0);
+    let recent = NSMenuItem::new(mtm);
+    recent.setTitle(&NSString::from_str("Open Recent"));
+    recent.setSubmenu(Some(&NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Open Recent"))));
+    m.addItem(&recent);
+    line(&m);
+    item(&m, "Save", sel!(saveSheet:), "s", 0);
+    item(&m, "Save As…", sel!(saveSheetAs:), "S", 0);
+    line(&m);
+    item(&m, "Export to Markdown…", sel!(exportSheet:), "", 0);
+    item(&m, "Export to LaTeX…", sel!(exportSheet:), "", 1);
     line(&m);
     item(&m, "Close", sel!(performClose:), "w", 0);
     let m = menu("Edit");
@@ -1392,7 +1909,8 @@ pub fn run() {
         functions: RefCell::new(catalog::own()),
         has_maxima: maxima::program().is_some(),
         folder, maxima, started,
-        shown: RefCell::default(), styled: RefCell::default(), bases: RefCell::default(), dressed: RefCell::default(), before_first: Cell::new(0.0),
+        shown: RefCell::default(), styled: RefCell::default(), bases: RefCell::default(), dressed: RefCell::default(), before_first: Cell::new(0.0), edited: Cell::new(None),
+        plots: RefCell::default(), windows: RefCell::new(settings.windows.clone()), hover: Cell::new(None), drag: Cell::new(None), wheel: Cell::new(None), hotkey: RefCell::new(None),
         hits: RefCell::default(), copied: Cell::new(None), pulse: RefCell::default(), waiting: Cell::new(None), typing: Cell::new(false),
         window: OnceCell::new(), view: OnceCell::new(), scroll: OnceCell::new(), side: OnceCell::new(), status: OnceCell::new(), list: OnceCell::new(),
         drawn: Cell::new(false), delegate: delegate.clone(),
@@ -1496,6 +2014,18 @@ pub fn run() {
     // What is not needed for the first line comes behind the first picture.
     dispatch2::DispatchQueue::main().exec_async(|| if let Some(a) = app() {
         a.fill_panel();
+        a.show_name();
+        a.fill_recent();
+        let v = a.view();
+        let track = NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveInKeyWindow | NSTrackingAreaOptions::InVisibleRect;
+        // SAFETY: the view owns the area and answers its messages
+        let area = unsafe { NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), NSRect::ZERO, track, Some(v), None) };
+        v.addTrackingArea(&area);
+        #[cfg(debug_assertions)]
+        let testing = std::env::var_os("NUMOGRAM_SCRIPT").is_some();
+        #[cfg(not(debug_assertions))]
+        let testing = false;
+        if !testing { a.make_ready() }
         a.read_manual();
     });
     time("ready", started);

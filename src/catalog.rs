@@ -101,6 +101,9 @@ pub const TEMPLATES: &[(&str, &[(&str, &str)])] = &[
         ("int(□, x)", "indefinite integral"), ("int(□, x = □..□)", "definite integral"), ("diff(□, x)", "derivative"), ("diff(□, x$2)", "second derivative"),
         ("limit(□, x = □)", "limit"), ("limit(□, x = □, right)", "limit from the right"), ("sum(□, k = 1..□)", "sum"), ("product(□, k = 1..□)", "product"), ("subs(x = □, □)", "value at a point"),
     ]),
+    ("PLOTS", &[
+        ("plot(□, x = □..□)", "plot of a function"), ("plot((□, □), x = □..□)", "plot of two functions"),
+    ]),
     ("ALGEBRA", &[
         ("□/(□)", "fraction"), ("(□)^□", "power"), ("sqrt(□)", "square root"), ("root(□, □)", "n-th root"), ("abs(□)", "absolute value"), ("exp(□)", "power of e"), ("log(□, □)", "logarithm to a base"), ("nCr(□, □)", "binomial coefficient"),
     ]),
@@ -138,6 +141,7 @@ pub struct Function {
     pub package: String,
 }
 const OWN: &[(&str, &str)] = &[
+    ("plot(f, x = a..b, y = c..d)", "Plot, y may be left out; several curves: plot((f, g), x = a..b)"),
     ("int(f, x = a..b)", "Integral; int(f, x) is the indefinite one"), ("diff(f, x$n)", "Derivative, n times; diff(f, x, y) by both"), ("solve(equation, x)", "Solves an equation, or (equations), (names)"),
     ("nsolve(equation, x = a..b)", "A solution as a number between two limits"), ("limit(f, x = a, side)", "Limit; side is left or right"), ("sum(f, k = a..b)", "Sum, also to inf"), ("product(f, k = a..b)", "Product"),
     ("taylor(f, x = a, n)", "Series around a up to the power n"), ("factor(f)", "Writes as a product"), ("expand(f)", "Multiplies out"), ("simplify(f)", "Looks for the shortest form"), ("partfrac(f, x)", "Partial fractions"),
