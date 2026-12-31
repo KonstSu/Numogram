@@ -12,9 +12,11 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 use std::cell::{Cell, RefCell};
 
-pub const WIDTH: f64 = 292.0;
+pub const WIDTH: f64 = 300.0;
 const HEAD: f64 = 84.0;
 const EDGE: f64 = 14.0;
+/// Kept free on the right: with a mouse the scroller is wide and takes its place from the list.
+const BAR: f64 = 18.0;
 pub const TABS: [(&str, &str); 5] = [("αΩ", "Symbols"), ("∫∑", "Forms"), ("c₀", "Constants"), ("kΩ", "Units"), ("ƒx", "Functions")];
 
 enum Face {
@@ -88,7 +90,8 @@ impl Keys {
         let l = Layout { m: &fonts };
         let mut keys: Vec<Key> = vec![];
         let mut y = 4.0;
-        let width = WIDTH - 2.0 * EDGE;
+        // Rows stand out by 6 on both sides.
+        let width = WIDTH - EDGE - BAR - 6.0;
         let title = |keys: &mut Vec<Key>, y: &mut f64, t: &str| {
             keys.push(Key { r: rect(EDGE, *y + 8.0, width, 16.0), face: Face::Title(t.into()), insert: String::new(), about: String::new() });
             *y += 30.0;
@@ -252,6 +255,12 @@ impl Keys {
 }
 /// A template as a formula, its places as small boxes.
 fn picture(text: &str) -> Option<Ex> {
+    // Lines of a diagram that are no formulas
+    if crate::diagram::is_when(text) {
+        let open = || sym("□");
+        let set = crate::expr::call("define", vec![open(), open()]);
+        return Some(if text.starts_with("every") { crate::expr::call("every", vec![open(), set]) } else { crate::expr::call("when", vec![open(), sym("<"), open(), set]) });
+    }
     fn boxes(e: &Ex) -> Ex {
         match e { Ex::Sym(s) if &**s == "zq" => sym("□"), e => e.map(&mut boxes) }
     }
@@ -326,4 +335,11 @@ pub fn make(mtm: MainThreadMarker, height: f64) -> (Retained<Side>, Retained<Key
     scroll.setDocumentView(Some(&keys));
     side.addSubview(&scroll);
     (side, keys, field)
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_button_has_a_picture() {
+        for (_, all) in crate::catalog::TEMPLATES { for (text, _) in *all { assert!(super::picture(text).is_some(), "{text}") } }
+    }
 }

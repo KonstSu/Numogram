@@ -14,10 +14,13 @@ use std::{
 };
 
 /// Functions that exist only inside a diagram: an integral over time, a transfer function, a step.
-pub const OWN: [&str; 3] = ["accum", "tf", "step"];
+pub const OWN: [&str; 4] = ["accum", "tf", "step", "sample"];
 const PRIME: &str = "_prime";
 const MOST_STEPS: usize = 60_000;
 const MOST_EVENTS: usize = 10_000;
+const MOST_TICKS: f64 = 20_000.0;
+/// The sign of `every`, where `when` has < or >
+pub const EVERY: char = '@';
 
 /// One line of the body.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,7 +50,8 @@ pub fn split(code: &str) -> Result<(Left, String), String> {
     };
     Ok((what, readable(right)))
 }
-/// `when h < 0: h' = -0.8 h', n = n + 1` taken apart, its formulas in a form that the parser reads.
+/// `when h < 0: h' = -0.8 h', n = n + 1` or `every 0.1 s: u = 2 e` taken apart; the latter has its period on the left.
+/// All of it with its formulas in a form that the parser reads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct When {
     pub left: String,
@@ -57,15 +61,18 @@ pub struct When {
     pub sets: Vec<(Left, String)>,
 }
 pub fn is_when(code: &str) -> bool {
-    code.trim_start().strip_prefix("when").is_some_and(|r| r.is_empty() || r.starts_with([' ', '(']))
+    let c = code.trim_start();
+    c.strip_prefix("when").or(c.strip_prefix("every")).is_some_and(|r| r.is_empty() || r.starts_with([' ', '(']))
 }
 pub fn when(code: &str) -> Result<When, String> {
-    let form = || "Write when h < 0: h' = -0.8 h'".to_string();
-    let (test, sets) = code.trim_start()[4..].split_once(':').ok_or_else(form)?;
-    let at = test.find(['<', '>', '=', '≤', '≥']).ok_or_else(form)?;
-    let c = test[at..].chars().next().unwrap();
-    let (left, right) = (test[..at].trim(), test[at + c.len_utf8()..].trim_start_matches('=').trim());
-    let sign = match c { '≤' => '<', '≥' => '>', c => c };
+    let clock = code.trim_start().strip_prefix("every");
+    let form = || if clock.is_some() { "Write every 0.1: u = 2 e".to_string() } else { "Write when h < 0: h' = -0.8 h'".to_string() };
+    let (test, sets) = clock.unwrap_or_else(|| &code.trim_start()[4..]).split_once(':').ok_or_else(form)?;
+    let (left, sign, right) = if clock.is_some() { (test.trim(), EVERY, "0") } else {
+        let at = test.find(['<', '>', '=', '≤', '≥']).ok_or_else(form)?;
+        let c = test[at..].chars().next().unwrap();
+        (test[..at].trim(), match c { '≤' => '<', '≥' => '>', c => c }, test[at + c.len_utf8()..].trim_start_matches('=').trim())
+    };
     // Commas between the sets; not those in brackets, nor a decimal one
     let s: Vec<char> = sets.chars().collect();
     let (mut parts, mut deep) = (vec![String::new()], 0);
@@ -83,12 +90,15 @@ pub struct Event {
     pub at: usize,
     pub sign: char,
     pub parts: Vec<Ex>,
+    /// The same as they were typed
+    pub typed: Vec<Ex>,
     pub targets: Vec<Left>,
 }
 pub fn typed_when(w: &When, parts: &[Ex], time: &str) -> Ex {
-    let mut a = vec![pretty(&parts[0], time), sym(w.sign.to_string()), pretty(&parts[1], time)];
+    let mut a = vec![pretty(&parts[0], time)];
+    if w.sign != EVERY { a.extend([sym(w.sign.to_string()), pretty(&parts[1], time)]) }
     a.extend(w.sets.iter().zip(&parts[2..]).map(|((l, _), e)| typed(l, e, time)));
-    call("when", a)
+    call(if w.sign == EVERY { "every" } else { "when" }, a)
 }
 /// int(e) is an integral over time here, and x' a signal.
 pub fn readable(s: &str) -> String {
@@ -136,6 +146,10 @@ pub fn pretty(e: &Ex, time: &str) -> Ex {
         }
         e => e.map(&mut |a| pretty(a, time)),
     }
+}
+/// The same with `2 s` as seconds, unless a signal is called s
+fn look(e: &Ex, time: &str, signals: &[Signal]) -> Ex {
+    pretty(&if signals.iter().any(|x| x.name == "s") { e.clone() } else { seconds(e) }, time)
 }
 pub fn typed(left: &Left, right: &Ex, time: &str) -> Ex {
     let l = match left {
@@ -204,6 +218,15 @@ struct Model {
     start: Vec<f64>,
     algebra: Vec<(usize, Node)>,
     jumps: Vec<Jump>,
+    ticks: Vec<Tick>,
+}
+/// What a clock does to a state. In a tick filters go on first, then what is measured is taken anew, then the lines with `every`.
+#[derive(Debug)]
+struct Tick {
+    period: f64,
+    phase: usize,
+    to: usize,
+    from: Node,
 }
 /// An event: when `test` falls below 0, or for `both` passes it either way, states get new values.
 #[derive(Debug)]
@@ -226,6 +249,30 @@ impl Model {
         self.fill(t, x, v);
         for ((_, f), o) in self.states.iter().zip(out) { *o = f.at(v) }
     }
+    /// What measures something that another gives in the same tick comes after it.
+    fn sort_ticks(&mut self) {
+        fn places(n: &Node, out: &mut Vec<usize>) {
+            match n { Node::K(_) => {} Node::V(i) => out.push(*i), Node::F(_, _, a) => places(a, out), Node::G(_, _, a, b) => { places(a, out); places(b, out) } }
+        }
+        let ticks = std::mem::take(&mut self.ticks);
+        let needs: Vec<Vec<usize>> = ticks.iter().map(|k| {
+            let (mut open, mut seen) = (vec![], BTreeSet::new());
+            places(&k.from, &mut open);
+            while let Some(i) = open.pop() {
+                if seen.insert(i) && let Some((_, f)) = self.algebra.iter().find(|a| a.0 == i) { places(f, &mut open) }
+            }
+            (0..ticks.len()).filter(|j| seen.contains(&self.states[ticks[*j].to].0) && ticks[*j].phase == 1).collect()
+        }).collect();
+        let (mut order, mut met) = (vec![], vec![false; ticks.len()]);
+        fn visit(i: usize, needs: &[Vec<usize>], met: &mut [bool], order: &mut Vec<usize>) {
+            if std::mem::replace(&mut met[i], true) { return }
+            for j in &needs[i] { visit(*j, needs, met, order) }
+            order.push(i);
+        }
+        for i in 0..ticks.len() { visit(i, &needs, &mut met, &mut order) }
+        let mut ticks: Vec<Option<Tick>> = ticks.into_iter().map(Some).collect();
+        self.ticks = order.into_iter().map(|i| ticks[i].take().unwrap()).collect();
+    }
     fn task(&self, t0: f64, t1: f64) -> Task {
         let place = |i: usize| match self.states.iter().position(|s| s.0 == i) { _ if i == 0 => "t".into(), Some(k) => format!("u[{}]", k + 1), None => format!("a{i}") };
         let mut numbers = vec![];
@@ -246,11 +293,13 @@ struct Run {
 /// What is worked out with a memory of its own.
 enum Part {
     Integral { input: Ex, start: Option<Ex> },
-    Transfer { num: Vec<f64>, den: Vec<f64>, gain: Dim, input: Ex },
+    /// With a period: in z
+    Transfer { num: Vec<f64>, den: Vec<f64>, gain: Dim, input: Ex, period: Option<Ex> },
+    Sample { input: Ex, period: Ex },
 }
 /// Takes integrals and transfer functions out of a formula; a name `#k` stays in their place.
 /// `2 s` and `9.81 m/s^2` have seconds in them, except where s belongs to a transfer function.
-fn seconds(e: &Ex) -> Ex {
+pub fn seconds(e: &Ex) -> Ex {
     fn unit(e: &Ex) -> Option<Ex> {
         Some(match e {
             Ex::Sym(s) if &**s == "s" => Ex::Unit("s".into()),
@@ -266,7 +315,7 @@ fn seconds(e: &Ex) -> Ex {
         Ex::Mul(a, b) | Ex::Div(a, b) if let (a, Some(u)) = (seconds(a), unit(b)) && (quantity(&a) || matches!((&a, e), (Ex::Num(_), Ex::Mul(..)))) => {
             if matches!(e, Ex::Mul(..)) { Ex::Mul(a.into(), u.into()) } else { Ex::Div(a.into(), u.into()) }
         }
-        Ex::Call(f, a) if &**f == "tf" && a.len() == 2 => call("tf", vec![a[0].clone(), seconds(&a[1])]),
+        Ex::Call(f, a) if &**f == "tf" && a.len() > 1 => call("tf", std::iter::once(a[0].clone()).chain(a[1..].iter().map(seconds)).collect()),
         e => e.map(&mut seconds),
     }
 }
@@ -279,12 +328,20 @@ fn take_out(e: &Ex, line: usize, parts: &mut Vec<(usize, Part)>) -> Result<Ex, S
             Part::Integral { input: go(&a[0]), start: a.get(1).cloned() }
         }
         Ex::Call(f, a) if &**f == "tf" => {
-            let [g, u] = &a[..] else { return Err("Write tf(G, u) with G in s, such as tf(1/(s + 1), u)".into()) };
-            let (num, den, gain) = ratio(g)?;
+            let (g, u, period) = match &a[..] { [g, u] => (g, u, None), [g, u, t] => (g, u, Some(t.clone())), _ => return Err("Write tf(G, u) with G in s, such as tf(1/(s + 1), u)".into()) };
+            let has = |x: &str| g.any(&|e| matches!(e, Ex::Sym(s) if &**s == x));
+            if period.is_some() && has("s") { return Err("With a period the fraction is one in z: tf(1/(z - 0.5), u, 0.1)".into()) }
+            if period.is_none() && has("z") { return Err("A fraction in z needs its period: tf(1/(z - 0.5), u, 0.1)".into()) }
+            fn in_s(e: &Ex) -> Ex { match e { Ex::Sym(z) if &**z == "z" => sym("s"), e => e.map(&mut in_s) } }
+            let (num, den, gain) = ratio(&in_s(g)).map_err(|e| if period.is_some() { e.replace("of s", "of z").replace("(s^2 + s + 1)", "(z - 0.5)") } else { e })?;
             let (num, den) = (trimmed(num), trimmed(den));
             if den.is_empty() { return Err("Division by zero".into()) }
-            if num.len() > den.len() { return Err("A transfer function needs at least as many powers of s below as above".into()) }
-            Part::Transfer { num, den, gain, input: go(u) }
+            if num.len() > den.len() { return Err(format!("A transfer function needs at least as many powers of {} below as above", if period.is_some() { "z" } else { "s" })) }
+            Part::Transfer { num, den, gain, input: go(u), period }
+        }
+        Ex::Call(f, a) if &**f == "sample" => {
+            let [u, t] = &a[..] else { return Err("Write sample(u, T): u as it was at the last multiple of T".into()) };
+            Part::Sample { input: go(u), period: t.clone() }
         }
         Ex::Call(f, a) if &**f == "diff" && a.len() < 3 => return Err("Write a derivative as x' = …, or smooth it: tf(s/(0.01 s + 1), u)".into()),
         e => {
@@ -375,7 +432,7 @@ impl std::convert::From<(usize, String)> for Halt {
     fn from(e: (usize, String)) -> Halt { Halt::Wrong(e.0, e.1) }
 }
 pub fn make(asked: &Asked, lines: &[Line], events: &[Event], read: Reader, julia: &dyn Fn(&Task) -> Option<Reply>) -> Result<Diagram, Halt> {
-    let last = lines.last().map_or(0, |l| l.at);
+    let last = lines.iter().map(|l| l.at).chain(events.iter().map(|e| e.at)).max().unwrap_or(0);
     let (t0, t1) = (float(&asked.from.v), float(&asked.to.v));
     eval::same(&asked.from, &asked.to, "join").map_err(|e| (last, plot::said(e)))?;
     if !(t0.is_finite() && t1.is_finite() && t0 < t1) { return Err((last, "Time needs a beginning and a later end: t = 0..20 s".into()).into()) }
@@ -389,18 +446,29 @@ pub fn make(asked: &Asked, lines: &[Line], events: &[Event], read: Reader, julia
             if seen.insert(x.clone(), l.at).is_some() { return Err((l.at, format!("{x} has a meaning already")).into()) }
         }
     }
+    // What only events and clocks change keeps its value between them.
+    let mut held: Vec<(String, usize)> = vec![];
+    for e in events {
+        for l in &e.targets {
+            if let Left::Signal(x) = l && !seen.contains_key(x) {
+                if *x == asked.time { return Err((e.at, format!("{x} is the time here")).into()) }
+                seen.insert(x.clone(), e.at);
+                held.push((x.clone(), e.at));
+            }
+        }
+    }
     let mut parts: Vec<(usize, Part)> = vec![];
     let mut starts: HashMap<String, (usize, Ex)> = HashMap::new();
     // Name, line, formula: what follows from others, and what grows at a rate
     let mut follows: Vec<(String, usize, Ex)> = vec![];
-    let mut grows: Vec<(String, usize, Ex)> = vec![];
+    let mut grows: Vec<(String, usize, Ex)> = held.iter().map(|(x, at)| (x.clone(), *at, n("0"))).collect();
     let own_s = seen.contains_key("s");
     for l in lines {
         let right = if own_s { l.right.clone() } else { seconds(&l.right) };
         match &l.left {
             Left::Start(x, k) => {
                 let x = rate(x, *k);
-                if !lines.iter().any(|o| matches!(&o.left, Left::Rate(y, m) if (0..*m).any(|i| rate(y, i) == x))) {
+                if !held.iter().any(|h| h.0 == x) && !lines.iter().any(|o| matches!(&o.left, Left::Rate(y, m) if (0..*m).any(|i| rate(y, i) == x))) {
                     return Err((l.at, "Only a signal given by its rate has a beginning: x' = …".into()).into());
                 }
                 starts.insert(x, (l.at, right));
@@ -422,6 +490,7 @@ pub fn make(asked: &Asked, lines: &[Line], events: &[Event], read: Reader, julia
             grows.push((format!("#{i}"), *at, input.clone()));
             if let Some(s) = start { starts.insert(format!("#{i}"), (*at, s.clone())); }
         }
+        if let Part::Sample { .. } = p { grows.push((format!("#{i}"), *at, n("0"))) }
     }
 
     // Units go round the loops until nothing new comes out.
@@ -434,7 +503,9 @@ pub fn make(asked: &Asked, lines: &[Line], events: &[Event], read: Reader, julia
         for (x, _, e) in &follows { if known[x].is_none() && let Some(d) = guess(e, &known) { news.push((x.clone(), d)) } }
         for (x, _, e) in &grows {
             if known[x].is_some() { continue }
-            let start = starts.get(x).and_then(|s| guess(&s.1, &known));
+            let start = starts.get(x).and_then(|s| guess(&s.1, &known))
+                .or_else(|| match x.strip_prefix('#').map(|i| &parts[i.parse::<usize>().unwrap()].1) { Some(Part::Sample { input, .. }) => guess(input, &known), _ => None })
+                .or_else(|| events.iter().zip(&tests).flat_map(|(e, t)| e.targets.iter().zip(&t.1[2..])).find_map(|(l, new)| if matches!(l, Left::Signal(y) if y == x) { guess(new, &known) } else { None }));
             if let Some(d) = start.or_else(|| guess(e, &known).map(|d| per_time(d, 1))) { news.push((x.clone(), d)) }
         }
         for (i, (_, p)) in parts.iter().enumerate() {
@@ -452,6 +523,14 @@ pub fn make(asked: &Asked, lines: &[Line], events: &[Event], read: Reader, julia
     let mut vars: Vec<(String, Dim)> = vec![(asked.time.clone(), tdim)];
     for (x, ..) in grows.iter().chain(&follows) { vars.push((x.clone(), known[x].unwrap())) }
     for (i, (_, p)) in parts.iter().enumerate() { if matches!(p, Part::Transfer { .. }) { let x = format!("#{i}"); vars.push((x.clone(), known[&x].unwrap())) } }
+    let clock = |e: &Ex, at: usize| -> Result<f64, (usize, String)> {
+        let q = eval::eval(e).map_err(|e| (at, plot::said(e)))?;
+        let v = float(&q.v);
+        let v = if q.dim == tdim { v } else if tdim != NONE && q.dim == tdim.map(|d| -d) { 1.0 / v } else { return Err((at, plot::said(plot::clash(&tdim, &q.dim, "join")))) };
+        if !(v > 0.0 && v.is_finite()) { return Err((at, "A period is a positive time".into())) }
+        if (t1 - t0) / v > MOST_TICKS { return Err((at, format!("More than {MOST_TICKS} ticks"))) }
+        Ok(v)
+    };
     let place = |x: &str| vars.iter().position(|v| v.0 == x).unwrap();
     let fits = |at: usize, node: Node, d: Dim, want: Dim| if d == want || (node.zero() && d == NONE) { Ok(node) } else { Err((at, plot::said(plot::clash(&want, &d, "join")))) };
     let mut model = Model { count: vars.len(), ..Default::default() };
@@ -480,8 +559,26 @@ pub fn make(asked: &Asked, lines: &[Line], events: &[Event], read: Reader, julia
     }
     let g = |f: fn(f64, f64) -> f64, name: &'static str, a: Node, b: Node| Node::G(f, name, Box::new(a), Box::new(b));
     for (i, (at, p)) in parts.iter().enumerate() {
-        let Part::Transfer { num, den, input, .. } = p else { continue };
-        let u = plot::compile(input, &vars).map_err(|e| (*at, e))?.0;
+        if let Part::Sample { input, period } = p {
+            let (from, d) = plot::compile(input, &vars).map_err(|e| (*at, e))?;
+            let x = format!("#{i}");
+            let to = grows.iter().position(|g| g.0 == x).unwrap();
+            model.ticks.push(Tick { period: clock(period, *at)?, phase: 1, to, from: fits(*at, from, d, known[&x].unwrap())? });
+            continue;
+        }
+        let Part::Transfer { num, den, input, period, .. } = p else { continue };
+        let mut u = plot::compile(input, &vars).map_err(|e| (*at, e))?.0;
+        let mut needs = used(input);
+        let period = period.as_ref().map(|t| clock(t, *at)).transpose()?;
+        if let Some(period) = period {
+            // It sees its input only at the ticks.
+            model.ticks.push(Tick { period, phase: 1, to: model.states.len(), from: u });
+            model.states.push((model.count, Node::K(0.0)));
+            model.start.push(0.0);
+            u = Node::V(model.count);
+            needs.clear();
+            model.count += 1;
+        }
         // Controllable form: a chain of integrators
         let k = den.len() - 1;
         let lead = den[k];
@@ -494,13 +591,14 @@ pub fn make(asked: &Asked, lines: &[Line], events: &[Event], read: Reader, julia
         let sum = |a: Node, b: Node| g(|a, b| a + b, "+", a, b);
         for i in 0..k {
             let f = if i + 1 < k { state(i + 1) } else { (0..k).filter(|j| a[*j] != 0.0).fold(u.clone(), |s, j| sum(s, times(-a[j], state(j)))) };
+            let f = match period { Some(period) => { model.ticks.push(Tick { period, phase: 0, to: model.states.len(), from: f }); Node::K(0.0) } None => f };
             model.states.push((first + i, f));
             model.start.push(0.0);
         }
         model.count += k;
         let mut out = if through != 0.0 { times(through, u) } else { Node::K(0.0) };
         for j in 0..k { let c = b(j) - a[j] * through; if c != 0.0 { out = sum(out, times(c, state(j))) } }
-        open.push((format!("#{i}"), *at, out, if through != 0.0 { used(input) } else { BTreeSet::new() }));
+        open.push((format!("#{i}"), *at, out, if through != 0.0 { needs } else { BTreeSet::new() }));
     }
     while !open.is_empty() {
         let waits = |names: &BTreeSet<String>| open.iter().any(|o| names.contains(&o.0));
@@ -525,9 +623,10 @@ pub fn make(asked: &Asked, lines: &[Line], events: &[Event], read: Reader, julia
     for (e, (at, parts)) in events.iter().zip(&tests) {
         let at = *at;
         let node = |e: &Ex| plot::compile(e, &vars).map_err(|e| (at, e));
-        let ((a, da), (b, db)) = (node(&parts[0])?, node(&parts[1])?);
+        let period = if e.sign == EVERY { Some(clock(&parts[0], at)?) } else { None };
+        let ((a, da), (b, db)) = if period.is_some() { ((Node::K(0.0), NONE), (Node::K(0.0), NONE)) } else { (node(&parts[0])?, node(&parts[1])?) };
         let (a, b) = if da == NONE && a.zero() { (a, b) } else { (a, fits(at, b, db, da)?) };
-        let test = if e.sign == '>' { g(|a, b| a - b, "-", b, a) } else { g(|a, b| a - b, "-", a, b) };
+        let test = if e.sign == EVERY { Node::K(0.0) } else if e.sign == '>' { g(|a, b| a - b, "-", b, a) } else { g(|a, b| a - b, "-", a, b) };
         let state = |x: &str| grows.iter().position(|s| s.0 == x);
         // A signal and all its rates rest together.
         let family = |x: &str| -> Vec<usize> { let base = x.split(PRIME).next().unwrap(); grows.iter().enumerate().filter(|(_, s)| s.0.split(PRIME).next() == Some(base)).map(|s| s.0).collect() };
@@ -540,14 +639,19 @@ pub fn make(asked: &Asked, lines: &[Line], events: &[Event], read: Reader, julia
             sets.push((i, fits(at, n, d, known[&x].unwrap())?));
             rest.extend(family(&x));
         }
+        if let Some(period) = period {
+            model.ticks.extend(sets.into_iter().map(|(to, from)| Tick { period, phase: 2, to, from }));
+            continue;
+        }
         for x in used(&parts[0]).iter().chain(&used(&parts[1])) { rest.extend(family(x)); }
         let rest: Vec<(usize, bool)> = rest.into_iter().map(|i| (i, grows[i].0.contains(PRIME))).collect();
         let name = rest.iter().find(|r| !r.1 && !grows[r.0].0.starts_with('#')).map_or(String::new(), |r| grows[r.0].0.clone());
         model.jumps.push(Jump { test, both: e.sign == '=', sets, rest, name });
     }
+    model.sort_ticks();
     let (run, by_julia) = match solve(&model, t0, t1).map_err(|e| (last, e))? {
         Some(r) => (r, false),
-        None if !model.jumps.is_empty() => return Err((last, "Parts of this system are far faster than others: Julia solves such, but not yet with events".into()).into()),
+        None if !model.jumps.is_empty() || !model.ticks.is_empty() => return Err((last, "Parts of this system are far faster than others: Julia solves such, but not yet with events or clocks".into()).into()),
         None => {
             let task = model.task(t0, t1);
             match julia(&task) {
@@ -556,8 +660,8 @@ pub fn make(asked: &Asked, lines: &[Line], events: &[Event], read: Reader, julia
             }
         }
     };
-    let signals: Vec<Signal> = lines.iter().flat_map(|l| names(std::slice::from_ref(&l.left))).map(|x| Signal { dim: known[&x].unwrap(), place: place(&x), name: x }).collect();
-    let blocks = blocks(lines, &signals, &asked.time);
+    let signals: Vec<Signal> = held.iter().map(|h| h.0.clone()).chain(lines.iter().flat_map(|l| names(std::slice::from_ref(&l.left)))).map(|x| Signal { dim: known[&x].unwrap(), place: place(&x), name: x }).collect();
+    let blocks = blocks(lines, events, &signals, &asked.time);
     Ok(Diagram { time: asked.time.clone(), tdim, tshown: asked.to.shown.clone(), span: (t0, t1), signals, blocks, read, values: RefCell::new(vec![0.0; model.count]), model, run, by_julia })
 }
 
@@ -665,10 +769,13 @@ impl<'a> Events<'a> {
         if self.count > MOST_EVENTS { return Err(format!("More than {MOST_EVENTS} events")) }
         let t = s.t + p * s.h;
         let before = s.at(p);
-        let mut x = before.clone();
-        let mut done = vec![false; self.watch.len()];
         self.soon = f64::INFINITY;
-        let d = s.h * 1e-3;
+        let after = self.fire(t, before.clone(), s.h * 1e-3, v)?;
+        Ok(Some(Found { t, before: Some(before), after }))
+    }
+    /// All events that are due at a state, and the state after them. d: a short time, to see which way things go.
+    fn fire(&mut self, t: f64, mut x: Vec<f64>, d: f64, v: &mut [f64]) -> Result<Vec<f64>, String> {
+        let mut done = vec![false; self.watch.len()];
         // The new values of one event can set off another.
         loop {
             let now: Vec<usize> = (0..self.watch.len()).filter(|j| {
@@ -700,7 +807,43 @@ impl<'a> Events<'a> {
         for j in 0..self.watch.len() {
             if !done[j] && !self.watch[j].turned { self.watch[j].below = self.test(j, t, &x, v) < 0.0 }
         }
-        Ok(Some(Found { t, before: Some(before), after: x }))
+        Ok(x)
+    }
+}
+/// The clocks of a system: each period, and how often it has ticked.
+struct Clocks {
+    from: f64,
+    all: Vec<(f64, f64)>,
+}
+impl Clocks {
+    fn new(m: &Model, from: f64) -> Clocks {
+        let mut all: Vec<(f64, f64)> = vec![];
+        for k in &m.ticks { if !all.iter().any(|c| c.0 == k.period) { all.push((k.period, 0.0)) } }
+        Clocks { from, all }
+    }
+    fn next(&self) -> f64 {
+        self.all.iter().map(|(p, n)| self.from + p * n).fold(f64::INFINITY, f64::min)
+    }
+    /// Periods whose time has come; clocks that differ only by rounding tick together.
+    fn due(&mut self, t: f64) -> Option<Vec<f64>> {
+        let from = self.from;
+        let due: Vec<f64> = self.all.iter_mut().filter(|(p, n)| from + p * n <= t + 1e-9 * p).map(|c| { c.1 += 1.0; c.0 }).collect();
+        (!due.is_empty()).then_some(due)
+    }
+    fn tick(&self, m: &Model, due: &[f64], t: f64, x: &[f64], resting: &[bool], v: &mut [f64]) -> Vec<f64> {
+        let mut x = x.to_vec();
+        for phase in 0..3 {
+            let mine = || m.ticks.iter().filter(|k| k.phase == phase && due.contains(&k.period) && !resting[k.to]);
+            if phase == 1 {
+                // One after the other: a filter may measure what another gives.
+                for k in mine() { m.fill(t, &x, v); x[k.to] = k.from.at(v) }
+            } else {
+                m.fill(t, &x, v);
+                let new: Vec<(usize, f64)> = mine().map(|k| (k.to, k.from.at(v))).collect();
+                for (i, value) in new { x[i] = value }
+            }
+        }
+        x
     }
 }
 /// Dormand and Prince, 5th order with the 4th as a check of every step. Nothing if the system is stiff.
@@ -728,12 +871,26 @@ fn solve(m: &Model, t0: f64, t1: f64) -> Result<Option<Run>, String> {
     let mut y = vec![0.0; k];
     let (mut steps, mut held) = (0, 0);
     let mut events = Events::new(m, t0, span, &v);
+    let mut clocks = Clocks::new(m, t0);
+    let mut again = 0.0f64;
     while t < t1 {
         steps += 1;
         if steps > MOST_STEPS { return Ok(None) }
-        // The last step must not leave a splinter.
+        if let Some(due) = clocks.due(t) {
+            x = clocks.tick(m, &due, t, &x, &events.resting, &mut v);
+            x = events.fire(t, x, span * 1e-7, &mut v)?;
+            m.rates(t, &x, &mut v, &mut f[0]);
+            events.hold(&mut f[0]);
+            run.t.push(t);
+            run.x.extend(&x);
+            run.f.extend(&f[0]);
+            run.rests = events.rests.clone();
+            for i in 0..k { size[i] = size[i].max(x[i].abs()) }
+        }
+        let goal = clocks.next().min(t1);
         h = h.min(span / 300.0).min(events.soon);
-        if t + 1.01 * h >= t1 { h = t1 - t }
+        let wished = h;
+        if t + 1.01 * h >= goal { h = goal - t }
         for s in 1..7 {
             for i in 0..k { y[i] = x[i] + h * A[s].iter().zip(&f).map(|(a, f)| a * f[i]).sum::<f64>() }
             let (_, now) = f.split_at_mut(s);
@@ -772,7 +929,9 @@ fn solve(m: &Model, t0: f64, t1: f64) -> Result<Option<Run>, String> {
                 held = 0;
                 continue;
             }
-            t = if h == t1 - t { t1 } else { t + h };
+            t = if h == goal - t { goal } else { t + h };
+            // A step cut short by a clock says nothing about the next.
+            again = if h < wished { wished } else { 0.0 };
             std::mem::swap(&mut x, &mut y);
             f.swap(0, 6);
             for i in 0..k { size[i] = size[i].max(x[i].abs()) }
@@ -786,6 +945,7 @@ fn solve(m: &Model, t0: f64, t1: f64) -> Result<Option<Run>, String> {
             break;
         }
         h *= if tiny { 5.0 } else if miss.is_finite() { (0.9 * miss.max(1e-10).powf(-0.2)).clamp(0.2, 5.0) } else { 0.2 };
+        h = h.max(std::mem::take(&mut again));
     }
     Ok(Some(run))
 }
@@ -954,10 +1114,10 @@ impl Builder<'_> {
         }
     }
     fn build(&mut self, e: &Ex, at: &[u8]) -> From {
-        let grows = |e: &Ex| e.any(&|e| matches!(e, Ex::Call(f, _) if ["accum", "tf"].contains(&&**f)));
+        let grows = |e: &Ex| e.any(&|e| matches!(e, Ex::Call(f, _) if ["accum", "tf", "sample"].contains(&&**f)));
         // A 0 that waits for a wire: 0 + 0, 2*0, sin(0)
         let open = match e { Ex::Add(a, b) | Ex::Mul(a, b) => **a == n("0") || **b == n("0"), Ex::Call(_, a) => a.len() == 1 && a[0] == n("0"), _ => false };
-        if self.within(e).is_empty() && !grows(e) && !open { return self.add(Kind::Source(pretty(e, self.time)), vec![], Some(at), vec![]) }
+        if self.within(e).is_empty() && !grows(e) && !open { return self.add(Kind::Source(look(e, self.time, self.signals)), vec![], Some(at), vec![]) }
         let quiet = |s: &Self, e: &Ex| s.within(e).is_empty() && !grows(e) && !e.any(&|e| *e == sym(s.time));
         // The part that goes in, and the part that is the number to change
         let through = |s: &mut Self, label: Ex, inner: &Ex, i: u8, change: Option<u8>| {
@@ -976,30 +1136,54 @@ impl Builder<'_> {
                 self.add(Kind::Sum, inputs, Some(at), ports)
             }
             Ex::Neg(a) => through(self, Ex::Neg(Rc::new(n("1"))), a, 0, None),
-            Ex::Mul(a, b) if quiet(self, a) && **a != n("0") => through(self, pretty(a, self.time), b, 1, Some(0)),
-            Ex::Mul(a, b) if quiet(self, b) && **b != n("0") => through(self, pretty(b, self.time), a, 0, Some(1)),
+            Ex::Mul(a, b) if quiet(self, a) && **a != n("0") => through(self, look(a, self.time, self.signals), b, 1, Some(0)),
+            Ex::Mul(a, b) if quiet(self, b) && **b != n("0") => through(self, look(b, self.time, self.signals), a, 0, Some(1)),
             Ex::Mul(a, b) => {
                 let (p, q) = (self.part(at, 0), self.part(at, 1));
                 let i = vec![(self.build(a, &p), false), (self.build(b, &q), false)];
                 self.add(Kind::Times, i, Some(at), vec![Some(p), Some(q)])
             }
-            Ex::Div(a, b) if quiet(self, b) => through(self, Ex::Div(Rc::new(n("1")), Rc::new(pretty(b, self.time))), a, 0, Some(1)),
+            Ex::Div(a, b) if quiet(self, b) => through(self, Ex::Div(Rc::new(n("1")), Rc::new(look(b, self.time, self.signals))), a, 0, Some(1)),
             Ex::Call(f, a) if &**f == "accum" => through(self, sym("∫"), &a[0], 0, None),
-            Ex::Call(f, a) if &**f == "tf" && a.len() == 2 => through(self, pretty(&a[0], self.time), &a[1], 1, Some(0)),
+            Ex::Call(f, a) if &**f == "sample" && a.len() == 2 => through(self, call("sample", vec![look(&a[1], self.time, self.signals)]), &a[0], 0, Some(1)),
+            Ex::Call(f, a) if &**f == "tf" && a.len() > 1 => through(self, pretty(&a[0], self.time), &a[1], 1, Some(0)),
             // One value goes in, whatever it is made of.
             Ex::Call(f, a) if a.len() == 1 => through(self, sym(&**f), &a[0], 0, None),
             e => {
                 let i: Vec<_> = self.within(e).into_iter().map(|s| (From::Signal(s), false)).collect();
                 let ports = vec![None; i.len()];
-                self.add(Kind::Pass(pretty(e, self.time)), i, Some(at), ports)
+                self.add(Kind::Pass(look(e, self.time, self.signals)), i, Some(at), ports)
             }
         }
     }
 }
-fn blocks(lines: &[Line], signals: &[Signal], time: &str) -> Vec<Block> {
+fn blocks(lines: &[Line], events: &[Event], signals: &[Signal], time: &str) -> Vec<Block> {
     let mut b = Builder { signals, time, made: vec![], row: 0, hidden: vec![] };
     let mut outputs: HashMap<String, usize> = HashMap::new();
     let number = |x: &str| signals.iter().position(|s| s.name == x);
+    // What an event or a clock keeps: first those with a clock, they have something that goes in.
+    let mut kept: Vec<&Event> = events.iter().collect();
+    kept.sort_by_key(|e| e.sign != EVERY);
+    for e in kept {
+        for (l, new) in e.targets.iter().zip(&e.typed[2..]) {
+            let Left::Signal(x) = l else { continue };
+            if outputs.contains_key(x) || lines.iter().any(|l| names(std::slice::from_ref(&l.left)).contains(x)) { continue }
+            b.row = e.at - 1;
+            b.hidden.clear();
+            let first = b.made.len();
+            if e.sign == EVERY {
+                let out = b.build(new, &[]);
+                b.add(Kind::Pass(call("every", vec![look(&e.typed[0], time, signals)])), vec![(out, false)], None, vec![Some(vec![])]);
+            } else {
+                b.add(Kind::Source(sym("when")), vec![], None, vec![]);
+            }
+            // Only one right side in a line can be found again to change it.
+            if e.targets.len() > 1 { for m in &mut b.made[first..] { (m.spot, m.label) = (None, None); m.ports.iter_mut().for_each(|p| *p = None) } }
+            let k = b.made.len() - 1;
+            b.made[k].signal = number(x);
+            outputs.insert(x.clone(), k);
+        }
+    }
     for l in lines {
         let (name, steps) = match &l.left { Left::Signal(x) => (x, 0), Left::Rate(x, k) => (x, *k), Left::Start(..) => continue };
         b.row = l.at - 1;
@@ -1110,6 +1294,66 @@ mod tests {
             ("when h < 0: h = q", "q has no value"), ("when h < 1 m: h = 1", "Cannot join a plain number and m"),
         ] {
             match view(&format!("diagram(t = 0..5)\n  h' = -1\n  y = h\n  {text}")) { View::Error(e, _) => assert_eq!(e, want, "{text}"), v => panic!("{text}: {v:?}") }
+        }
+    }
+    #[test]
+    fn stairs() {
+        // One line without gaps, and every jump stands upright
+        let d = std::rc::Rc::new(of("diagram(t = 0..4)\n  every 1: n = 0.01 + 3 n"));
+        let p = crate::plot::signals(&d, &[0]);
+        let l = p.trace(0, p.window, 600.0, 300.0);
+        assert!(l.len() == 1 && l[0].windows(2).all(|w| (w[0].1 - w[1].1).abs() < 0.5 || (w[0].0 - w[1].0).abs() < 1e-6), "{l:?}");
+    }
+    #[test]
+    fn clocks() {
+        // A tick at the very end is not run any more: there the value before it counts.
+        let near = |d: &super::Diagram, name: &str, exact: &dyn Fn(f64) -> f64| near(d, name, |t| exact(if t == d.span.1 { t - 1e-8 } else { t }));
+        let k = |t: f64, p: f64| (t / p + 1e-9).floor();
+        near(&of("diagram(t = 0..5)\n  y = sample(t^2, 0.7)"), "y", &|t| (k(t, 0.7) * 0.7).powi(2));
+        near(&of("diagram(t = 0..5)\n  every 0.7: n = n + 1"), "n", &|t| k(t, 0.7) + 1.0);
+        near(&of("diagram(t = 0..5)\n  n(0) = 3\n  every 0.7: n = 2 n"), "n", &|t| 3.0 * 2f64.powf(k(t, 0.7) + 1.0));
+        // Old values count, also with two lines of one clock
+        let fib = |t: f64| { let (mut a, mut b) = (0.0, 1.0); for _ in 0..=k(t, 0.5) as usize { (a, b) = (b, a + b) } a };
+        near(&of("diagram(t = 0..5)\n  b(0) = 1\n  every 0.5: a = b, b = a + b"), "a", &fib);
+        near(&of("diagram(t = 0..5)\n  b(0) = 1\n  every 0.5: a = b\n  every 0.5: b = a + b"), "a", &fib);
+        // Filters in z: a lag, a delay, one that lets its input through
+        near(&of("diagram(t = 0..3)\n  y = tf(1/(z - 0.5), 1, 0.1)"), "y", &|t| 2.0 * (1.0 - 0.5f64.powf(k(t, 0.1))));
+        near(&of("diagram(t = 0..5)\n  y = tf(1/z, t, 0.4)"), "y", &|t| (k(t, 0.4) - 1.0).max(0.0) * 0.4);
+        near(&of("diagram(t = 0..3)\n  y = tf(z/(z - 0.5), 1, 0.1)"), "y", &|t| 2.0 - 0.5f64.powf(k(t, 0.1)));
+        near(&of("diagram(t = 0..3)\n  y = tf(1/(z^2 - z + 0.24), 1, 0.1)"), "y", &|t| {
+            let (mut a, mut b) = (0.0, 0.0);
+            for _ in 0..k(t, 0.1) as usize { (a, b) = (b, b - 0.24 * a + 1.0) }
+            a
+        });
+        // A sampler that measures a sampler, whatever the order of the lines
+        near(&of("diagram(t = 0..5)\n  y = sample(x, 0.5)\n  x = sample(t, 0.5)"), "y", &|t| k(t, 0.5) * 0.5);
+        // A digital controller and a plant that goes on between the ticks
+        let plant = |t: f64| {
+            let (mut x, mut i, mut at) = (0.0f64, 0.0f64, 0.0f64);
+            loop {
+                let e = 1.0 - x;
+                i += 0.2 * e;
+                let (u, d) = (2.0 * e + i, (t - at).min(0.2));
+                x = u + (x - u) * (-d).exp();
+                at += 0.2;
+                if at >= t { return x }
+            }
+        };
+        near(&of("diagram(t = 0..6)\n  e = 1 - y\n  every 0.2: i = i + 0.2 e, u = 2 e + i + 0.2 e\n  y = tf(1/(s + 1), u)"), "y", &plant);
+        // Units; a frequency is a period as well
+        let d = of("diagram(t = 0..2 s)\n  v = sample(3 m/s * t, 10 Hz)\n  every 100 ms: n = n + 1");
+        near(&d, "v", &|t| 0.3 * k(t, 0.1));
+        near(&d, "n", &|t| k(t, 0.1) + 1.0);
+        // A clock and an event
+        near(&of("diagram(t = 0..5)\n  every 0.5: n = n + 1\n  when n > 3: n = 0"), "n", &|t| (k(t, 0.5) + 1.0) % 4.0);
+        for (text, want) in [
+            ("every 0.1", "Write every 0.1: u = 2 e"), ("every 0: u = 1", "A period is a positive time"), ("every 1e-6: u = 1", "More than 20000 ticks"),
+            ("y = tf(1/(s + 1), 1, 0.1)", "With a period the fraction is one in z: tf(1/(z - 0.5), u, 0.1)"),
+            ("y = tf(1/(z - 0.5), 1)", "A fraction in z needs its period: tf(1/(z - 0.5), u, 0.1)"),
+            ("y = sample(t)", "Write sample(u, T): u as it was at the last multiple of T"),
+            ("y = t\n  every 0.1: y = 1", "Only a signal given by its rate can jump: y' = …, 0 if it is constant between the events"),
+        ] {
+            match view(&format!("diagram(t = 0..5)\n  {text}")) { View::Error(e, _) => assert_eq!(e, want, "{text}"), v => panic!("{text}: {v:?}") }
         }
     }
     #[test]

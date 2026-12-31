@@ -105,7 +105,7 @@ pub const TEMPLATES: &[(&str, &[(&str, &str)])] = &[
         ("plot(□, x = □..□)", "plot of a function"), ("plot((□, □), x = □..□)", "plot of two functions"),
     ]),
     ("DIAGRAMS", &[
-        ("diagram(t = 0..□)\n  y = int(□)", "diagram: signals over time"), ("tf(□, □)", "transfer function in s"), ("int(□, □)", "integral with a start"), ("step(t - □)", "step"), ("when □ < 0: □ = □", "event in a diagram"),
+        ("diagram(t = 0..□)\n  y = int(□)", "diagram: signals over time"), ("tf(□, □)", "transfer function in s"), ("int(□, □)", "integral with a start"), ("step(t - □)", "step"), ("when □ < 0: □ = □", "event in a diagram"), ("every □: □ = □", "at the ticks of a clock"), ("sample(□, 0.1)", "taken every 0.1 and held"), ("tf(1/(z - 0.5), □, 0.1)", "transfer function in z"),
     ]),
     ("ALGEBRA", &[
         ("□/(□)", "fraction"), ("(□)^□", "power"), ("sqrt(□)", "square root"), ("root(□, □)", "n-th root"), ("abs(□)", "absolute value"), ("exp(□)", "power of e"), ("log(□, □)", "logarithm to a base"), ("nCr(□, □)", "binomial coefficient"),
@@ -146,7 +146,7 @@ pub struct Function {
 }
 const OWN: &[(&str, &str)] = &[
     ("plot(f, x = a..b, y = c..d)", "Plot, y may be left out; several curves: plot((f, g), x = a..b)"),
-    ("diagram(t = a..b)", "Signals over time, each on an indented line below: y = int(1 - y)"), ("tf(G, u)", "In a diagram: u through a transfer function, tf(1/(s + 1), u)"), ("step(t)", "In a diagram: 0 before t = 0, then 1"),
+    ("diagram(t = a..b)", "Signals over time, each on an indented line below: y = int(1 - y)"), ("tf(G, u)", "In a diagram: u through a transfer function, tf(1/(s + 1), u)"), ("step(t)", "In a diagram: 0 before t = 0, then 1"), ("sample(u, T)", "In a diagram: u as it was at the last multiple of T"),
     ("int(f, x = a..b)", "Integral; int(f, x) is the indefinite one"), ("diff(f, x$n)", "Derivative, n times; diff(f, x, y) by both"), ("solve(equation, x)", "Solves an equation, or (equations), (names)"),
     ("nsolve(equation, x = a..b)", "A solution as a number between two limits"), ("limit(f, x = a, side)", "Limit; side is left or right"), ("sum(f, k = a..b)", "Sum, also to inf"), ("product(f, k = a..b)", "Product"),
     ("taylor(f, x = a, n)", "Series around a up to the power n"), ("factor(f)", "Writes as a product"), ("expand(f)", "Multiplies out"), ("simplify(f)", "Looks for the shortest form"), ("partfrac(f, x)", "Partial fractions"),

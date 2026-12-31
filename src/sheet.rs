@@ -380,10 +380,15 @@ impl Sheet {
                 Err(e) => { first.get_or_insert((i + 1, View::Error(e, true))); }
             }
         }
-        if split.is_empty() { return Err(first.unwrap_or((0, View::Error("Its signals stand below, each line indented: y = int(1 - y)".into(), true)))) }
-        let own = diagram::names(&split.iter().map(|s| s.1.clone()).collect::<Vec<_>>());
+        if split.is_empty() && whens.is_empty() { return Err(first.unwrap_or((0, View::Error("Its signals stand below, each line indented: y = int(1 - y)".into(), true)))) }
+        let mut own = diagram::names(&split.iter().map(|s| s.1.clone()).collect::<Vec<_>>());
+        for (l, _) in whens.iter().flat_map(|w| &w.1.sets) { if let diagram::Left::Signal(x) = l && !own.contains(x) { own.push(x.clone()) } }
         let mut bound = own.clone();
         bound.extend([asked.time.clone(), "s".into()]);
+        let own_s = own.iter().any(|x| x == "s");
+        let shown = |e: &Ex| if own_s { e.clone() } else { diagram::seconds(e) };
+        // Only where nothing else is called so
+        if !scope.variable("z") { bound.push("z".into()) }
         let names = Within(&scope, &bound);
         let read = {
             let (env, external, bound) = (env.clone(), self.external.clone(), bound.clone());
@@ -409,7 +414,7 @@ impl Sheet {
             match e {
                 Ok(e) => {
                     if let diagram::Left::Signal(x) | diagram::Left::Rate(x, _) = &left { rows[at].defines = Some(x.clone()) }
-                    rows[at].typed = Some(diagram::typed(&left, &e, &asked.time));
+                    rows[at].typed = Some(diagram::typed(&left, &shown(&e), &asked.time));
                     match self.resolve(&e, env, &bound, &mut vec![]) {
                         Ok(right) => lines.push(diagram::Line { at, left, typed: e, right }),
                         Err(s) => { first.get_or_insert((at, stopped(s))); }
@@ -428,9 +433,9 @@ impl Sheet {
             let all: Result<Vec<Ex>, _> = [&w.left, &w.right].into_iter().chain(w.sets.iter().map(|s| &s.1)).map(read).collect();
             match all {
                 Ok(all) => {
-                    rows[at].typed = Some(diagram::typed_when(&w, &all, &asked.time));
+                    rows[at].typed = Some(diagram::typed_when(&w, &all.iter().map(shown).collect::<Vec<_>>(), &asked.time));
                     match all.iter().map(|e| self.resolve(e, env, &bound, &mut vec![])).collect::<Result<Vec<_>, _>>() {
-                        Ok(parts) => events.push(diagram::Event { at, sign: w.sign, parts, targets: w.sets.into_iter().map(|s| s.0).collect() }),
+                        Ok(parts) => events.push(diagram::Event { at, sign: w.sign, parts, typed: all, targets: w.sets.into_iter().map(|s| s.0).collect() }),
                         Err(s) => { first.get_or_insert((at, stopped(s))); }
                     }
                 }

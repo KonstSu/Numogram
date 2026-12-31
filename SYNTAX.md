@@ -162,6 +162,10 @@ as blocks and wires, and their course is drawn. Everything of the sheet can be u
 - `diagram((y, u), t = 0..20)` draws only these signals. Else it is the last one, with those that have the same unit.
 - `when h < 0: h' = -0.8 h', n = n + 1` is an event: at the moment when the condition becomes true, signals given by their rate jump. `<` and
   `>` wait for that direction, `=` for both. All new values are worked out from the old ones. A counter is a signal with `n' = 0`.
+- `every 0.1 s: i = i + e, u = 2 e + i` works at t = start, start + 0.1 s, … All new values are worked out from the old ones, also those of other
+  lines with the same clock. In between they are held, and the first one is 0 or `u(0) = …`. The period may be a frequency: `every 10 Hz: …`.
+- `sample(u, T)` takes u at each tick and holds it. `tf(1/(z - 0.5), u, T)` is a filter in z; the third part, its period, tells it from one in s.
+  In a tick filters go on first, then samplers take their input, then `every` works. A tick at the very end is not run.
 - Behind a number `s` are seconds, `step(t - 2 s)`; in the fraction of a `tf` it is always the s of the transfer function.
 - With units, time needs one too: `t = 0..20 s`; then `int` of volts gives volts times seconds.
 - A loop needs something with a memory, an `int` or a `tf`: `y = 1 - y` alone is no signal.

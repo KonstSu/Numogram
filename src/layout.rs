@@ -195,6 +195,14 @@ impl Layout<'_> {
                 self.at_least(&a[0], 1, size).then(self.unit(&a[1], size), gap)
             }
             ("define", 2) => self.lay(&a[0], size).then(self.sign_text("≔", size), size * 0.28).then(self.lay(&a[1], size), size * 0.28),
+            ("every", 2..) => {
+                let mut b = self.text("every", Style::Function, size).then(self.lay(&a[0], size), size * 0.35).then(self.sign_text(":", size), size * 0.1);
+                for (i, s) in a[1..].iter().enumerate() {
+                    if i > 0 { b = b.then(self.sign_text(",", size), size * 0.05) }
+                    b = b.then(self.lay(s, size), size * 0.4);
+                }
+                b
+            }
             // when h < 0: h' ≔ …
             ("when", 4..) if let Ex::Sym(sign) = &a[1] => {
                 let gap = size * 0.28;

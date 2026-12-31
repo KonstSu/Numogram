@@ -8,7 +8,10 @@ formulas, recalculates what follows, and calls Maxima only when symbols are need
 [SYNTAX.md](SYNTAX.md): the language. [VISION.md](VISION.md): where it goes, and the first law, speed. The look is after the CCRU; there is no connection with it, nor
 with SpeedCrunch, Mathcad or Maple.
 
+Needs a Mac and [Rust](https://rustup.rs). Tested on Apple silicon only.
+
 ```sh
+git clone https://github.com/KonstSu/Numogram.git && cd Numogram
 brew install maxima     # only for symbols; numbers and units work without it
 tools/bundle.sh         # target/Numogram.app
 cargo test              # needs Maxima
@@ -44,7 +47,9 @@ The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h ->
   text; right click for the rest. Each of these changes only the text of the lines, ⌘Z takes it back. Where blocks were moved to stands at
   the end of the notebook file; ⌘Z does not undo a move, *Arrange by Itself* does. Solved in the app itself (Dormand–Prince, relative error 1e-7 a step).
 - **Events**: `when h < 0: h' = -0.8 h'` in a diagram. The moment is found to the last digits, then the solver begins anew. What bounces without
-  end in a finite time comes to rest, and a note says when. A stiff system with events is refused so far.
+  end in a finite time comes to rest, and a note says when. A stiff system with events or clocks is refused so far.
+- **Discrete time**: `every 0.1 s: u = 2 e` for digital controllers, `sample(u, T)`, and filters in z: `tf(1/(z - 0.5), u, 0.1)`. The solver lands
+  exactly on every tick, so a digital controller and a plant that goes on between the ticks live in one diagram.
 - **Julia** solves the stiff ones, whose parts differ much in speed (Rodas5P). The app notices them within milliseconds. Julia is needed only
   for these: installed by you, its solver set up once after a click, in a folder of the app; what is missing is loaded from Julia's package
   server into `~/.julia`. The first answer takes some seconds, a new system about 0.1 s, other numbers in it 1 or 2 ms. It stops after
@@ -93,5 +98,3 @@ folder of data. `NUMOGRAM_TIME=1` prints how long the start and each change take
 they nor its code are in here): lines of `CHECK_EVAL`, expression, result with tabs between, taken from its `testevaluator.cpp`.
 
 The zone in the status line is the one of the numogram: the digits of the last result, summed to one.
-
-Not there yet: Julia.

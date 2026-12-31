@@ -1995,6 +1995,8 @@ impl App {
             "windows" => for l in self.plots.borrow().iter() { println!("{} {:?} at {:?}", l.line, l.window, l.field) },
             "tab" => self.tab(rest.parse().unwrap()),
             "panel" => self.toggle_panel(),
+            // Scrollers as they are with a mouse, or if the system always shows them
+            "wide" => { let s = self.side.get().unwrap().1.enclosingScrollView().unwrap(); s.setScrollerStyle(objc2_app_kit::NSScrollerStyle::Legacy); println!("room {}", s.contentSize().width) }
             "theme" => { self.settings.borrow_mut().theme = rest.into(); self.wear() }
             "search" => { self.side.get().unwrap().2.setStringValue(&NSString::from_str(rest)); self.fill_panel() }
             "insert" => self.insert(rest),

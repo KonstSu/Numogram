@@ -377,7 +377,7 @@ impl Plot {
             let y = at(p);
             if let Some((q, z)) = before {
                 match (z.is_finite(), y.is_finite()) {
-                    (true, true) if (row(y) - row(z)).abs() > 6.0 => {
+                    (true, true) if (row(y) - row(z)).abs() > if self.signals { 0.5 } else { 6.0 } => {
                         // Steep, or a jump? A steep piece shrinks when it is halved.
                         let (mut a, mut b) = ((q, z), (p, y));
                         let whole = (y - z).abs();
@@ -392,7 +392,8 @@ impl Plot {
                         }
                         if jump {
                             lines.last_mut().unwrap().push((a.0, row(a.1)));
-                            lines.push(vec![(b.0, row(b.1))]);
+                            // A signal that jumps is drawn as a stair, a pole of a function is a gap.
+                            if self.signals { lines.last_mut().unwrap().push((b.0, row(b.1))) } else { lines.push(vec![(b.0, row(b.1))]) }
                         }
                     }
                     (true, false) | (false, true) => {

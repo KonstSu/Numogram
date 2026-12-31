@@ -269,7 +269,8 @@ impl<'a> Editor<'a> {
         let line_name = |s: &Self, row: usize| match split(crate::sheet::code(&s.lines[row])) { Ok((Left::Signal(x) | Left::Rate(x, _), _)) => x, _ => String::new() };
         let Some(spot) = b.spot.clone() else {
             // An integral of x' = …, or a second name for a signal
-            let Some(row) = b.ports[0].as_ref().map(|s| s.row) else { return Err("This integral belongs to the line above: change it there".into()) };
+            let Some(row) = b.ports.first().and_then(|p| p.as_ref()).map(|s| s.row) else { return Err("Change this block in its line".into()) };
+            if is_when(&self.lines[row]) { return Err("Change this block in its line".into()) }
             let name = line_name(self, row);
             if !self.lines[row].contains(['\'', '′']) {
                 let source = plainly(&self.d.signals[self.d.blocks[b.inputs[0].0].signal.unwrap()].name);
@@ -435,7 +436,7 @@ mod tests {
     #[test]
     fn whatever_is_done() {
         let mut done = 0;
-        for text in [LOOP, SWING, "diagram(t = 0..5)\n  x' = 10 (y - x)\n  y' = x (28 - z) - y\n  z' = x y - 8/3*z\n  x(0) = 1", "diagram(t = 0..5)\n  a = sin(2 t)\n  y = -(a + 1)/2*int(a, 1) - (3 - a)\n  q = max(a, y)", "diagram(t = 0..3)\n  h'' = -9.81 - 0.1 h'\n  h(0) = 1\n  n' = 0\n  y = 2 h + n\n  when h < 0: h' = -0.8 h', n = n + 1"] {
+        for text in [LOOP, SWING, "diagram(t = 0..5)\n  x' = 10 (y - x)\n  y' = x (28 - z) - y\n  z' = x y - 8/3*z\n  x(0) = 1", "diagram(t = 0..5)\n  a = sin(2 t)\n  y = -(a + 1)/2*int(a, 1) - (3 - a)\n  q = max(a, y)", "diagram(t = 0..3)\n  h'' = -9.81 - 0.1 h'\n  h(0) = 1\n  n' = 0\n  y = 2 h + n\n  when h < 0: h' = -0.8 h', n = n + 1", "diagram(t = 0..3)\n  e = 1 - y\n  every 0.2: u = 2 e + i\n  every 0.1: i = i + 0.1 e, m = 3\n  y = tf(1/(s + 1), u)\n  q = sample(2 y, 0.5) + tf(1/(z - 0.5), e, 0.1)"] {
             let d = diagram(text).unwrap();
             let (l, h) = body(text);
             let n = d.blocks.len();
