@@ -4,6 +4,7 @@ mod bars;
 mod catalog;
 mod chart;
 mod diagram;
+mod edit;
 mod eval;
 mod expr;
 mod hotkey;

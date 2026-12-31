@@ -30,6 +30,10 @@ use std::{
     time::Instant,
 };
 
+#[path = "hand.rs"]
+mod hand;
+use hand::Hand;
+
 const GUTTER: f64 = 52.0;
 const RIGHT: f64 = 22.0;
 const TOP: f64 = 16.0;
@@ -57,12 +61,14 @@ pub struct Settings {
     saved: u64,
     recent: Vec<String>,
     windows: Windows,
+    /// Blocks of diagrams that were moved
+    places: notebook::Places,
     answers: BTreeMap<String, String>,
     cache: HashMap<String, Reply>,
 }
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { window: None, digits: 12, size: 15.0, on_top: false, theme: theme::K_SPACE.name.into(), panel: true, tab: 0, formulas: true, ready: true, file: None, saved: 0, recent: vec![], windows: Windows::new(), answers: BTreeMap::new(), cache: HashMap::new() }
+        Settings { window: None, digits: 12, size: 15.0, on_top: false, theme: theme::K_SPACE.name.into(), panel: true, tab: 0, formulas: true, ready: true, file: None, saved: 0, recent: vec![], windows: Windows::new(), places: Default::default(), answers: BTreeMap::new(), cache: HashMap::new() }
     }
 }
 
@@ -117,8 +123,8 @@ pub struct App {
     hover: Cell<Option<NSPoint>>,
     /// Height of the sheet with everything drawn below its last line
     least: Cell<f64>,
-    /// Diagrams on the screen: line, place, scale; and the wire under the pointer.
-    schemes: RefCell<Vec<(usize, NSRect, f64, Rc<Scheme>)>>,
+    hand: Hand,
+    /// The wire under the pointer: line, block it comes from
     over: Cell<Option<(usize, usize, NSPoint)>>,
     drag: Cell<Option<(usize, Part, NSPoint)>>,
     /// Whether the running scroll belongs to an axis, and when it last moved.
@@ -181,7 +187,7 @@ define_class!(
         fn mouse_down(&self, e: &NSEvent) {
             let p = self.convertPoint_fromView(e.locationInWindow(), None);
             let Some(a) = app() else { return };
-            if a.click(p) || a.grab(p, e.clickCount()) { return }
+            if a.click(p) || a.take(p, e.clickCount()) || a.grab(p, e.clickCount()) { return }
             let place = a.place_in_formula(p);
             let _: () = unsafe { msg_send![super(self), mouseDown: e] };
             // A plain click on a formula: the cursor goes to about the same part of the text.
@@ -190,23 +196,24 @@ define_class!(
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, e: &NSEvent) {
             let p = self.convertPoint_fromView(e.locationInWindow(), None);
-            if app().is_some_and(|a| a.drag_to(p)) { return }
+            if app().is_some_and(|a| a.pull(p) || a.drag_to(p)) { return }
             let _: () = unsafe { msg_send![super(self), mouseDragged: e] };
         }
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, e: &NSEvent) {
-            if app().is_some_and(|a| a.drag.take().is_some()) { return }
+            if app().is_some_and(|a| a.release() || a.drag.take().is_some()) { return }
             let _: () = unsafe { msg_send![super(self), mouseUp: e] };
         }
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, e: &NSEvent) {
             let p = self.convertPoint_fromView(e.locationInWindow(), None);
             if let Some(part) = app().and_then(|a| a.hovers(Some(p))) { return cursor_of(part).set() }
+            if app().is_some_and(|a| a.near(Some(p))) { return }
             let _: () = unsafe { msg_send![super(self), mouseMoved: e] };
         }
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, e: &NSEvent) {
-            if let Some(a) = app() { let _ = a.hovers(None); }
+            if let Some(a) = app() { let _ = a.hovers(None); a.near(None); }
             let _: () = unsafe { msg_send![super(self), mouseExited: e] };
         }
         #[unsafe(method(scrollWheel:))]
@@ -256,6 +263,7 @@ define_class!(
 impl Paper {
     fn result_menu(&self, e: &NSEvent) -> Option<Retained<NSMenu>> {
         let p = self.convertPoint_fromView(e.locationInWindow(), None);
+        if let Some(m) = app()?.scheme_menu(p) { return Some(m) }
         if let Some(l) = app()?.plots.borrow().iter().find(|l| inside(p, l.outer)) {
             let m = NSMenu::new(self.mtm());
             let tag = l.line as isize + 1;
@@ -391,6 +399,22 @@ define_class!(
         #[unsafe(method(plotCopy:))]
         fn plot_copy(&self, s: &NSMenuItem) {
             if let Some(a) = app() { a.copy_plot(s.tag() as usize - 1) }
+        }
+        #[unsafe(method(schemeTool:))]
+        fn scheme_tool(&self, s: &NSMenuItem) {
+            if let Some(a) = app() { a.menu_tool(s.tag() as usize) }
+        }
+        #[unsafe(method(schemeDelete:))]
+        fn scheme_delete(&self, _: &NSMenuItem) {
+            if let Some(a) = app() { a.menu_delete() }
+        }
+        #[unsafe(method(schemeText:))]
+        fn scheme_text(&self, _: &NSMenuItem) {
+            if let Some(a) = app() { a.menu_text() }
+        }
+        #[unsafe(method(schemeTidy:))]
+        fn scheme_tidy(&self, _: &NSMenuItem) {
+            if let Some(a) = app() { a.tidy() }
         }
         #[unsafe(method(stayReady:))]
         fn stay_ready(&self, _: &NSMenuItem) {
@@ -582,6 +606,7 @@ impl App {
     }
     fn changed(&self) {
         let t = Instant::now();
+        self.hand.let_go();
         self.refresh();
         time("results", t);
         self.save_text();
@@ -605,6 +630,7 @@ impl App {
         // What failed for want of Maxima or of time deserves another try.
         s.cache.retain(|_, r| !matches!(r, Reply::Failed(_)));
         s.windows = self.used_windows();
+        s.places = notebook::used_places(&self.text(), &self.hand.places.borrow());
         let f = self.window.get().unwrap().frame();
         s.window = Some([f.origin.x, f.origin.y, f.size.width, f.size.height]);
         let new = self.folder.join("settings.new");
@@ -632,7 +658,7 @@ impl App {
         self.windows.borrow().iter().filter(|(k, _)| text.split('\n').any(|l| code(l) == k.as_str())).map(|(k, w)| (k.clone(), *w)).collect()
     }
     fn contents(&self) -> String {
-        notebook::to_file(&self.text(), &self.windows.borrow())
+        notebook::to_file(&self.text(), &self.windows.borrow(), &self.hand.places.borrow())
     }
     fn name(&self) -> String {
         self.settings.borrow().file.as_ref().and_then(|f| Path::new(f).file_stem()).map_or("Notebook".into(), |s| s.to_string_lossy().into_owned())
@@ -663,7 +689,8 @@ impl App {
         }
     }
     fn load(&self, contents: &str, file: Option<String>) {
-        let (text, windows) = notebook::from_file(contents);
+        let (text, windows, places) = notebook::from_file(contents);
+        *self.hand.places.borrow_mut() = places;
         *self.windows.borrow_mut() = windows;
         let named = file.is_some();
         self.settings.borrow_mut().file = file;
@@ -712,7 +739,7 @@ impl App {
         let old = self.settings.borrow().file.clone().filter(|_| !elsewhere);
         let Some(path) = old.clone().or_else(|| self.ask_path("Save Notebook", &self.name(), "numogram")) else { return false };
         // Another program may have written the file since.
-        if old.is_some() && let Ok(there) = std::fs::read_to_string(&path) && let (t, w) = notebook::from_file(&there) && let there = notebook::to_file(&t, &w) && notebook::mark(&there) != self.settings.borrow().saved && there != self.contents() {
+        if old.is_some() && let Ok(there) = std::fs::read_to_string(&path) && let (t, w, p) = notebook::from_file(&there) && let there = notebook::to_file(&t, &w, &p) && notebook::mark(&there) != self.settings.borrow().saved && there != self.contents() {
             let a = NSAlert::new(self.view().mtm());
             a.setMessageText(&NSString::from_str(&format!("“{}” was changed outside of Numogram", self.name())));
             a.setInformativeText(&NSString::from_str("Replacing it loses those changes."));
@@ -756,9 +783,9 @@ impl App {
             let width = v.bounds().size.width - GUTTER - RIGHT;
             let shape = chart::height(width, self.settings.borrow().size) / width;
             for (n, line) in plots.iter().enumerate() {
-                let (p, d) = match &rows[*line].view { View::Plot(p) => (p, None), View::Diagram(d, p) => (p, Some(d)), _ => continue };
+                let (p, d) = match &rows[*line].view { View::Plot(p) => (p, None), View::Diagram(d, p) => (p, Some((d, self.moves(*line, d, 1.0)))), _ => continue };
                 let window = text.split('\n').nth(*line).and_then(|l| self.windows.borrow().get(code(l)).copied()).unwrap_or(p.window);
-                let data = chart::printed(p, d, window, shape, format == Format::Latex, v.mtm()).ok_or_else(|| std::io::Error::other("A plot could not be drawn"))?;
+                let data = chart::printed(p, d.as_ref().map(|d| (d.0, &d.1[..])), window, shape, format == Format::Latex, v.mtm()).ok_or_else(|| std::io::Error::other("A plot could not be drawn"))?;
                 std::fs::write(to.join(format!("plot-{}.{}", n + 1, format.picture())), data.to_vec())?;
             }
             std::fs::write(file, document)
@@ -886,7 +913,7 @@ impl App {
                 };
                 if b.width > room { let k = (room / b.width).max(0.45); scaled(b, k) } else { b }
             };
-            for (s, line) in shown.iter_mut().zip(text.split('\n')) {
+            for (row, (s, line)) in shown.iter_mut().zip(text.split('\n')).enumerate() {
                 let used = line.chars().count() as f64 * digit;
                 let wraps = (used / width).ceil().max(1.0);
                 s.input = s.row.typed.as_ref().map(|e| lay(e, width));
@@ -937,8 +964,8 @@ impl App {
                     }
                     Some(b) => under += b.height() + size * 1.15,
                     None if let (Some(d), Some(_)) = (&s.diagram, &s.plot) => {
-                        let scheme = wires::arrange(&d.blocks, &|i| d.signals[i].shown(), &*fonts, size);
-                        under += scheme.height * scheme.scale(width) + size * 1.2 + chart::height(width, size) + size * 0.8;
+                        let scheme = wires::arrange(&d.blocks, &|i| d.signals[i].shown(), &*fonts, size).moved(&self.moves(row, d, size), size, width);
+                        under += size * hand::STRIP + scheme.height * scheme.scale(width) + size * 1.2 + chart::height(width, size) + size * 0.8;
                         s.scheme = Some(Rc::new(scheme));
                     }
                     None if s.plot.is_some() => under += chart::height(width, size) + size * 0.8,
@@ -960,7 +987,6 @@ impl App {
         time("  dress", t);
         self.hits.borrow_mut().clear();
         self.plots.borrow_mut().clear();
-        self.schemes.borrow_mut().clear();
         self.over.set(None);
         if self.hover.take().is_some() { self.hint() }
         v.setNeedsDisplay(true);
@@ -1257,13 +1283,11 @@ impl App {
                 let faint = !matches!(s.row.view, View::Plot(_) | View::Diagram(..));
                 if let (Some(d), Some(scheme)) = (&s.diagram, &s.scheme) {
                     let k = scheme.scale(w);
-                    let place = rect(GUTTER, from, scheme.width * k, scheme.height * k);
+                    let place = rect(GUTTER, from + size * hand::STRIP, scheme.width * k, scheme.height * k);
                     let hover = self.over.get().filter(|o| o.0 == i).map(|o| o.1);
                     wires::draw(scheme, d, p, place.origin, k, &wires::Look { t: &t, fonts: &fonts, size, hover, faint });
-                    let mut schemes = self.schemes.borrow_mut();
-                    schemes.retain(|o| o.0 != i);
-                    schemes.push((i, place, k, scheme.clone()));
-                    from += place.size.height + size * 1.2;
+                    if !faint { self.draw_hand(&hand::Scene { line: i, place, k, scheme: scheme.clone(), diagram: d.clone() }, &t, &fonts, size) }
+                    from += place.size.height + size * (1.2 + hand::STRIP);
                 }
                 let outer = rect(GUTTER, from, w, chart::height(w, size));
                 let look = chart::Look { t: &t, fonts: &fonts, size, hover: self.hover.get(), faint };
@@ -1406,9 +1430,10 @@ impl App {
     }
     /// The part of a plot under the pointer.
     fn wire_at(&self, p: NSPoint) -> Option<(usize, usize, NSPoint)> {
-        self.schemes.borrow().iter().find_map(|(line, r, k, s)| {
+        self.scenes().iter().find_map(|s| {
+            let (r, k) = (s.place, s.k);
             if !inside(p, rect(r.origin.x - 6.0, r.origin.y, r.size.width + 12.0, r.size.height)) { return None }
-            s.net_at(((p.x - r.origin.x) / k, (p.y - r.origin.y) / k), 7.0 / k).map(|n| (*line, n, p))
+            s.scheme.net_at(((p.x - r.origin.x) / k, (p.y - r.origin.y) / k), 7.0 / k).map(|n| (s.line, n, p))
         })
     }
     fn hovers(&self, p: Option<NSPoint>) -> Option<Part> {
@@ -1417,7 +1442,7 @@ impl App {
         if wire != was {
             let size = self.settings.borrow().size;
             for (line, ..) in wire.iter().chain(&was) {
-                if let Some((_, r, ..)) = self.schemes.borrow().iter().find(|s| s.0 == *line) {
+                if let Some(r) = self.scenes().iter().find(|s| s.line == *line).map(|s| s.place) {
                     self.view().setNeedsDisplayInRect(rect(0.0, r.origin.y - 4.0, self.view().bounds().size.width, r.size.height + size * 8.0));
                 }
             }
@@ -1453,7 +1478,7 @@ impl App {
         self.hovers(None);
         let v = self.view();
         // With the blocks above it
-        let all = self.schemes.borrow().iter().find(|s| s.0 == line).map_or(l.outer, |s| rect(l.outer.origin.x, s.1.origin.y, l.outer.size.width, l.outer.origin.y + l.outer.size.height - s.1.origin.y));
+        let all = self.scenes().iter().find(|s| s.line == line).map_or(l.outer, |s| rect(l.outer.origin.x, s.place.origin.y, l.outer.size.width, l.outer.origin.y + l.outer.size.height - s.place.origin.y));
         let Some(rep) = v.bitmapImageRepForCachingDisplayInRect(all) else { return };
         v.cacheDisplayInRect_toBitmapImageRep(all, &rep);
         // SAFETY: no properties are needed for PNG
@@ -1536,6 +1561,8 @@ impl App {
     fn put(&self, text: &str, r: NSRange) {
         let v = self.view();
         self.typing.set(false);
+        // Lines that read as before lose their spaces with the rest.
+        if text.contains('\n') { self.styled.borrow_mut().clear() }
         unsafe { v.insertText_replacementRange(&NSString::from_str(text), r) };
         self.typing.set(false);
         self.hide_list();
@@ -1563,6 +1590,7 @@ impl App {
     }
     /// Keys with a meaning of their own.
     fn command(&self, c: Sel) -> bool {
+        if self.hand_key(c) { return true }
         let list = self.list.get().filter(|l| l.0.isVisible());
         if let Some((_, l)) = list {
             let state = objc2::DefinedClass::ivars(&**l);
@@ -1862,13 +1890,36 @@ impl App {
             "over" => {
                 // over LINE SIGNAL: the pointer on its block
                 let (line, name) = rest.split_once(' ').unwrap();
-                let (_, r, k, s) = self.schemes.borrow().iter().find(|s| s.0 == line.parse::<usize>().unwrap()).unwrap().clone();
+                let hand::Scene { place: r, k, scheme: s, .. } = self.scenes().into_iter().find(|s| s.line == line.parse::<usize>().unwrap()).unwrap();
                 let d = self.shown.borrow()[line.parse::<usize>().unwrap()].diagram.clone().unwrap();
                 let i = d.blocks.iter().position(|b| b.signal.is_some_and(|x| d.signals[x].name == name)).unwrap();
                 let _ = self.hovers(Some(NSPoint::new(r.origin.x + s.blocks[i].x * k, r.origin.y + s.blocks[i].y * k)));
                 println!("over {:?}", self.over.get());
             }
-            "text" => println!("{:?}", self.text()),
+            "text" => println!("{:?} chosen {:?}", self.text(), selection(v)),
+            "undo" => if let Some(u) = v.undoManager() { println!("undo {}", u.canUndo()); u.undo() },
+            // menu LINE what TOOL: the tool of the menu that opens there
+            "menu" => {
+                let w: Vec<&str> = rest.split(' ').collect();
+                let m = self.scheme_menu(self.point_of(w[0].parse().unwrap(), w[1])).unwrap();
+                println!("menu {:?}", m.itemArray().iter().map(|i| i.title().to_string()).collect::<Vec<_>>());
+                match w[2] { "tidy" => self.tidy(), "text" => self.menu_text(), "delete" => self.menu_delete(), n => self.menu_tool(n.parse().unwrap()) }
+            }
+            "contents" => println!("{}", self.contents()),
+            // Ends the event, as every click does: what can be undone is grouped by events
+            "event" => if let Some(e) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(NSEventType::ApplicationDefined, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0, 0, None, 0, 0, 0) { NSApplication::sharedApplication(v.mtm()).postEvent_atStart(&e, false) },
+            // On a diagram: pull LINE from to, pick LINE what, twice LINE what, point LINE what, key NAME, blocks LINE
+            "pull" | "hold" | "pick" | "twice" | "point" => {
+                let w: Vec<&str> = rest.split(' ').collect();
+                let line = w[0].parse().unwrap();
+                let (a, b) = (self.point_of(line, w[1]), w.get(2).map(|b| self.point_of(line, b)));
+                let send = |t, p: NSPoint, clicks| { let e = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(t, v.convertPoint_toView(p, None), NSEventModifierFlags::empty(), 0.0, self.window.get().unwrap().windowNumber(), None, 0, clicks, 1.0).unwrap(); match t { NSEventType::LeftMouseDown => v.mouseDown(&e), NSEventType::LeftMouseUp => v.mouseUp(&e), NSEventType::MouseMoved => v.mouseMoved(&e), _ => v.mouseDragged(&e) } };
+                if word == "point" { return send(NSEventType::MouseMoved, a, 0) }
+                send(NSEventType::LeftMouseDown, a, if word == "twice" { 2 } else { 1 });
+                if let Some(b) = b { let t = Instant::now(); for k in 1..=10 { let k = k as f64 / 10.0; send(NSEventType::LeftMouseDragged, NSPoint::new(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k), 1) } println!("{word} {:.1} ms a step", t.elapsed().as_secs_f64() * 100.0) }
+                if word != "hold" { send(NSEventType::LeftMouseUp, b.unwrap_or(a), 1) }
+            }
+            "blocks" => { let s = self.scenes(); let s = s.iter().find(|s| s.line == rest.parse::<usize>().unwrap()).unwrap(); for (i, b) in s.diagram.blocks.iter().enumerate() { println!("{i} {:?} {:?} {}", b.kind, b.inputs, s.diagram.key(i)) } }
             "state" => println!("hidden {} active {}", NSApplication::sharedApplication(v.mtm()).isHidden(), NSApplication::sharedApplication(v.mtm()).isActive()),
             "write" => self.write_window(rest.parse().unwrap()),
             "copyplot" => { self.copy_plot(rest.parse().unwrap()); println!("png {:?}", NSPasteboard::generalPasteboard().dataForType(unsafe { NSPasteboardTypePNG }).map(|d| d.len())) }
@@ -2041,7 +2092,7 @@ pub fn run() {
         has_maxima: maxima::program().is_some(),
         folder, maxima, started,
         shown: RefCell::default(), styled: RefCell::default(), bases: RefCell::default(), dressed: RefCell::default(), before_first: Cell::new(0.0), edited: Cell::new(None),
-        plots: RefCell::default(), windows: RefCell::new(settings.windows.clone()), hover: Cell::new(None), least: Cell::new(0.0), schemes: RefCell::default(), over: Cell::new(None), drag: Cell::new(None), wheel: Cell::new(None), fetching: Cell::new(false), fetched: Cell::new(None), hotkey: RefCell::new(None),
+        plots: RefCell::default(), windows: RefCell::new(settings.windows.clone()), hover: Cell::new(None), least: Cell::new(0.0), hand: Hand::new(settings.places.clone()), over: Cell::new(None), drag: Cell::new(None), wheel: Cell::new(None), fetching: Cell::new(false), fetched: Cell::new(None), hotkey: RefCell::new(None),
         hits: RefCell::default(), copied: Cell::new(None), pulse: RefCell::default(), waiting: Cell::new(None), typing: Cell::new(false),
         window: OnceCell::new(), view: OnceCell::new(), scroll: OnceCell::new(), side: OnceCell::new(), status: OnceCell::new(), list: OnceCell::new(),
         drawn: Cell::new(false), delegate: delegate.clone(),

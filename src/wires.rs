@@ -32,6 +32,10 @@ pub struct Net {
     pub lines: Vec<Vec<P>>,
     /// Ends, with a minus where it is taken away
     ends: Vec<(P, Option<bool>)>,
+    /// The block and its input at each end; none where a signal ends in its name
+    to: Vec<Option<(usize, usize)>>,
+    /// The whole way to each end
+    ways: Vec<Vec<P>>,
     dots: Vec<P>,
     /// The name of the signal, and where its text begins
     name: Option<(Box_, P)>,
@@ -41,6 +45,8 @@ pub struct Scheme {
     pub height: f64,
     pub blocks: Vec<Placed>,
     pub nets: Vec<Net>,
+    /// Where the blocks stand if nobody moves them
+    pub home: Vec<P>,
 }
 
 /// Something in a column: a block, a wire that passes, or the open end of a signal.
@@ -253,8 +259,8 @@ pub fn arrange(blocks: &[Block], names: &dyn Fn(usize) -> Ex, m: &dyn Measure, s
                 net.lines.push(match lane { Some(l) if (ty - sy).abs() > 0.5 => vec![(sx, sy), (l, sy), (l, ty), (tx, ty)], _ => vec![(sx, sy), (tx, ty)] });
                 turns.push(ty);
                 match s.1 {
-                    Item::Block(b) => net.ends.push(((tx, ty), sign(&blocks[b], s.2))),
-                    Item::End(_) => net.ends.push(((tx, ty), None)),
+                    Item::Block(b) => { net.ends.push(((tx, ty), sign(&blocks[b], s.2))); net.to.push(Some((b, s.2))) }
+                    Item::End(_) => { net.ends.push(((tx, ty), None)); net.to.push(None) }
                     p => open.push(p),
                 }
             }
@@ -268,6 +274,7 @@ pub fn arrange(blocks: &[Block], names: &dyn Fn(usize) -> Ex, m: &dyn Measure, s
                     if below(j) {
                         net.lines.push(vec![(sx, sy), (l, sy), (l, floor), (p.x, floor), (p.x, p.y + p.h / 2.0)]);
                         net.ends.push(((p.x, p.y + p.h / 2.0), sign(&blocks[j], k)));
+                        net.to.push(Some((j, k)));
                         rises.push(p.x);
                     } else {
                         let n = lanes[column[j]].iter().position(|l| *l == Lane::Up(j, k)).unwrap();
@@ -275,6 +282,7 @@ pub fn arrange(blocks: &[Block], names: &dyn Fn(usize) -> Ex, m: &dyn Measure, s
                         let tx = p.x - edge(p, ty);
                         net.lines.push(vec![(sx, sy), (l, sy), (l, floor), (up, floor), (up, ty), (tx, ty)]);
                         net.ends.push(((tx, ty), sign(&blocks[j], k)));
+                        net.to.push(Some((j, k)));
                         rises.push(up);
                     }
                 }
@@ -297,10 +305,32 @@ pub fn arrange(blocks: &[Block], names: &dyn Fn(usize) -> Ex, m: &dyn Measure, s
             let p = &placed[i];
             net.name = Some((b.clone(), if ends.contains(&i) { (left[columns - 1] + size * 0.1, y[&Item::End(i)] + size * 0.28) } else { (p.x + p.w / 2.0 + size * 0.3, p.y - size * 0.3 - b.down) }));
         }
+        net.ways = net.ends.iter().map(|(end, _)| {
+            let same = |a: P, b: P| (a.0 - b.0).abs() < 0.1 && (a.1 - b.1).abs() < 0.6;
+            let mut way = vec![*end];
+            // Back from piece to piece
+            for _ in 0..columns + 1 {
+                let first = way[0];
+                let Some(l) = net.lines.iter().find(|l| same(*l.last().unwrap(), first)) else { break };
+                way.splice(0..1, l.iter().copied());
+            }
+            straight(way)
+        }).collect();
         nets.push(net);
     }
     let height = low + size * (0.9 + 0.62 * returning.len() as f64);
-    Scheme { width, height, blocks: placed, nets }
+    let home = placed.iter().map(|p| (p.x, p.y)).collect();
+    Scheme { width, height, blocks: placed, nets, home }
+}
+/// Without the points between which nothing turns.
+fn straight(w: Vec<P>) -> Vec<P> {
+    let mut out: Vec<P> = vec![];
+    for p in w {
+        if out.last().is_some_and(|q| (q.0 - p.0).abs() < 0.01 && (q.1 - p.1).abs() < 0.01) { continue }
+        if let [.., a, b] = out[..] && ((a.0 - b.0).abs() < 0.01 && (b.0 - p.0).abs() < 0.01 || (a.1 - b.1).abs() < 0.01 && (b.1 - p.1).abs() < 0.01) { out.pop(); }
+        out.push(p);
+    }
+    out
 }
 fn sign(b: &Block, input: usize) -> Option<bool> {
     matches!(b.kind, Kind::Sum).then(|| b.inputs[input].1)
@@ -313,25 +343,250 @@ fn edge(p: &Placed, y: f64) -> f64 {
     (r * r - out * out).sqrt()
 }
 
+/// What the mouse can take: a block, or a wire by the input it leads to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick {
+    Block(usize),
+    Wire(usize, usize),
+}
+fn far(p: P, a: P, b: P) -> f64 {
+    let (x, y) = (p.0.clamp(a.0.min(b.0), a.0.max(b.0)), p.1.clamp(a.1.min(b.1), a.1.max(b.1)));
+    (p.0 - x).hypot(p.1 - y)
+}
+/// Whether a way goes through a block.
+fn through(w: &[P], b: &Placed, room: f64) -> bool {
+    w.windows(2).any(|s| s[0].0.min(s[1].0) < b.x + b.w / 2.0 + room && s[0].0.max(s[1].0) > b.x - b.w / 2.0 - room && s[0].1.min(s[1].1) < b.y + b.h / 2.0 + room && s[0].1.max(s[1].1) > b.y - b.h / 2.0 - room)
+}
 impl Scheme {
     /// Small enough for the sheet.
     pub fn scale(&self, width: f64) -> f64 {
         (width / self.width).min(1.0)
     }
+    pub fn block_at(&self, p: P) -> Option<usize> {
+        self.blocks.iter().position(|b| (p.0 - b.x).abs() <= b.w / 2.0 && (p.1 - b.y).abs() <= b.h / 2.0)
+    }
+    /// The wire at a point: whose it is, and where it leads. On a common part it is the one that ends first.
+    pub fn wire_at(&self, p: P, near: f64) -> Option<(usize, Option<(usize, usize)>)> {
+        let mut best: Option<(f64, f64, usize, usize)> = None;
+        for (i, n) in self.nets.iter().enumerate() {
+            for (k, w) in n.ways.iter().enumerate() {
+                let Some((s, d)) = w.windows(2).map(|s| far(p, s[0], s[1])).enumerate().min_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
+                if d > near { continue }
+                let rest: f64 = w[s + 1..].windows(2).map(|s| (s[0].0 - s[1].0).hypot(s[0].1 - s[1].1)).sum::<f64>() + (p.0 - w[s + 1].0).hypot(p.1 - w[s + 1].1);
+                if best.is_none_or(|b| d < b.0 - 0.5 || d < b.0 + 0.5 && rest < b.1) { best = Some((d, rest, i, k)) }
+            }
+        }
+        best.map(|(_, _, i, k)| (i, self.nets[i].to[k]))
+    }
     /// The net at a point, if it has a name to say.
     pub fn net_at(&self, p: P, near: f64) -> Option<usize> {
-        let far = |a: P, b: P| {
-            let (x, y) = (p.0.clamp(a.0.min(b.0), a.0.max(b.0)), p.1.clamp(a.1.min(b.1), a.1.max(b.1)));
-            (p.0 - x).hypot(p.1 - y)
-        };
-        self.nets.iter().enumerate().filter(|(_, n)| n.signal.is_some())
-            .map(|(i, n)| {
-                let block = &self.blocks[n.from];
-                let on = (p.0 - block.x).abs() < block.w / 2.0 && (p.1 - block.y).abs() < block.h / 2.0;
-                (if on { 0.0 } else { n.lines.iter().flat_map(|l| l.windows(2)).map(|s| far(s[0], s[1])).fold(f64::INFINITY, f64::min) }, i)
-            })
-            .filter(|n| n.0 <= near).min_by(|a, b| a.0.total_cmp(&b.0)).map(|n| n.1)
+        self.block_at(p).or_else(|| self.wire_at(p, near).map(|w| w.0)).filter(|i| self.nets[*i].signal.is_some())
     }
+    pub fn way(&self, block: usize, input: usize) -> Option<&Vec<P>> {
+        self.nets.iter().find_map(|n| n.to.iter().position(|t| *t == Some((block, input))).map(|k| &n.ways[k]))
+    }
+    /// Where the output of a block is.
+    pub fn output(&self, i: usize) -> P {
+        let b = &self.blocks[i];
+        (b.x + b.w / 2.0, b.y)
+    }
+    /// Whether a block may stand there, clear of the others.
+    pub fn free(&self, i: usize, x: f64, y: f64, room: f64) -> bool {
+        let a = &self.blocks[i];
+        self.blocks.iter().enumerate().all(|(j, b)| i == j || (x - b.x).abs() >= (a.w + b.w) / 2.0 + room || (y - b.y).abs() >= (a.h + b.h) / 2.0 + room)
+    }
+    /// The nearest height at which a wire of this block runs straight.
+    pub fn level(&self, i: usize, y: f64, near: f64) -> f64 {
+        let now = self.blocks[i].y;
+        let mut all = vec![];
+        for (j, n) in self.nets.iter().enumerate() {
+            for (e, to) in n.ends.iter().zip(&n.to) {
+                let Some((b, _)) = to else { continue };
+                if *b == i && j != i { all.push(self.blocks[j].y - (e.0.1 - now)) }
+                if j == i && *b != i { all.push(e.0.1) }
+            }
+        }
+        all.into_iter().filter(|v| (v - y).abs() < near).min_by(|a, b| (a - y).abs().total_cmp(&(b - y).abs())).unwrap_or(y)
+    }
+    /// Blocks that were moved by hand, by so much from where they would stand. Their wires find new ways round everything.
+    pub fn moved(mut self, by: &[P], size: f64, room: f64) -> Scheme {
+        let wide = self.width.max(room);
+        let mut went = vec![false; self.blocks.len()];
+        for (i, d) in by.iter().enumerate().take(self.blocks.len()) {
+            if d.0.hypot(d.1) < 0.5 { continue }
+            let (b, n) = (&mut self.blocks[i], &mut self.nets[i]);
+            let right = n.name.as_ref().map_or(b.x + b.w / 2.0, |(l, p)| (p.0 + l.width).max(b.x + b.w / 2.0));
+            // The first column keeps a little room for wires that come from behind.
+            let x = d.0.clamp((b.w / 2.0 + size * 1.3 - b.x).min(0.0), (wide - right).max(0.0));
+            let y = d.1.max((b.h / 2.0 + size * 0.7 - b.y).min(0.0));
+            b.x += x;
+            b.y += y;
+            if let Some((_, p)) = &mut n.name { *p = (p.0 + x, p.1 + y) }
+            for (e, to) in n.ends.iter_mut().zip(&n.to) { if to.is_none() { e.0 = (e.0.0 + x, e.0.1 + y) } }
+            for m in self.nets.iter_mut() {
+                for (e, to) in m.ends.iter_mut().zip(&m.to) { if to.is_some_and(|t| t.0 == i) { e.0 = (e.0.0 + x, e.0.1 + y) } }
+            }
+            went[i] = true;
+        }
+        if !went.contains(&true) { return self }
+        // The inputs of a sum lie in the order of where they come from.
+        let mut other = vec![false; self.nets.len()];
+        for b in 0..self.blocks.len() {
+            let mut ends: Vec<(usize, usize)> = self.nets.iter().enumerate().flat_map(|(i, n)| n.to.iter().enumerate().filter(|(_, t)| t.is_some_and(|t| t.0 == b)).map(move |(k, _)| (i, k))).collect();
+            ends.retain(|(i, k)| self.nets[*i].ends[*k].0.0 < self.blocks[b].x - 0.1);
+            if !went[b] && !ends.iter().any(|e| went[e.0]) || !self.blocks[b].round { continue }
+            let mut ports: Vec<P> = ends.iter().map(|(i, k)| self.nets[*i].ends[*k].0).collect();
+            ports.sort_by(|a, b| a.1.total_cmp(&b.1));
+            ends.sort_by(|a, b| self.blocks[a.0].y.total_cmp(&self.blocks[b.0].y));
+            for ((i, k), p) in ends.into_iter().zip(ports) { if self.nets[i].ends[k].0 != p { self.nets[i].ends[k].0 = p; other[i] = true } }
+        }
+        let again: Vec<bool> = self.nets.iter().enumerate().map(|(i, n)| other[i] || went[n.from] || n.to.iter().flatten().any(|t| went[t.0]) || n.ways.iter().any(|w| (0..went.len()).any(|b| went[b] && through(w, &self.blocks[b], size * 0.2)))).collect();
+        let low = self.blocks.iter().map(|b| b.y + b.h / 2.0).fold(self.height - size, f64::max);
+        let (wide, high) = (self.blocks.iter().map(|b| b.x + b.w / 2.0 + size).fold(self.width, f64::max), low + size * 2.4);
+        for (i, _) in again.iter().enumerate().filter(|a| *a.1) { self.nets[i].ways.clear() }
+        for i in (0..self.nets.len()).filter(|i| again[*i]) {
+            let from = self.output(i);
+            let mut ways: Vec<Vec<P>> = vec![];
+            let n = &self.nets[i];
+            // The nearest first: the others branch off from it.
+            let mut order: Vec<usize> = (0..n.ends.len()).collect();
+            let away = |k: usize| (n.ends[k].0.0 - from.0).abs() + (n.ends[k].0.1 - from.1).abs();
+            order.sort_by(|a, b| away(*a).total_cmp(&away(*b)));
+            let mut made = vec![vec![]; order.len()];
+            for k in order {
+                let end = n.ends[k].0;
+                // Into a sum from below where that was so
+                let up = n.to[k].is_some_and(|(b, _)| (self.blocks[b].x - end.0).abs() < 0.1);
+                let others: Vec<&Vec<P>> = self.nets.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, n)| &n.ways).collect();
+                let w = route(&self.blocks, &others, &ways, from, end, up, wide, high, size);
+                ways.push(w.clone());
+                made[k] = w;
+            }
+            let n = &mut self.nets[i];
+            n.dots = forks(&made);
+            n.lines = made.clone();
+            n.ways = made;
+        }
+        let bottom = self.nets.iter().flat_map(|n| n.ways.iter().flatten()).map(|p| p.1).fold(self.blocks.iter().map(|b| b.y + b.h / 2.0).fold(0.0, f64::max), f64::max);
+        self.height = bottom + size * 0.9;
+        self.width = self.nets.iter().flat_map(|n| n.ways.iter().flatten()).map(|p| p.0 + 2.0).chain(self.nets.iter().filter_map(|n| n.name.as_ref().map(|(l, p)| p.0 + l.width))).fold(self.width, f64::max);
+        self
+    }
+}
+/// Points where a net parts: three ways or more meet.
+fn forks(ways: &[Vec<P>]) -> Vec<P> {
+    let mut out: Vec<P> = vec![];
+    for p in ways.iter().flatten() {
+        let mut ways_out = [false; 4];
+        for s in ways.iter().flat_map(|w| w.windows(2)) {
+            if far(*p, s[0], s[1]) > 0.3 { continue }
+            for q in s {
+                let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+                if dx > 0.6 { ways_out[0] = true } else if dx < -0.6 { ways_out[1] = true } else if dy > 0.6 { ways_out[2] = true } else if dy < -0.6 { ways_out[3] = true }
+            }
+        }
+        if ways_out.iter().filter(|w| **w).count() > 2 && !out.iter().any(|o| (o.0 - p.0).hypot(o.1 - p.1) < 1.0) { out.push(*p) }
+    }
+    out
+}
+/// The cheapest way with right angles: short, few turns, not along other wires, gladly along its own.
+#[allow(clippy::too_many_arguments)]
+fn route(blocks: &[Placed], others: &[&Vec<P>], own: &[Vec<P>], from: P, end: P, up: bool, wide: f64, high: f64, size: f64) -> Vec<P> {
+    let stub = size * 0.55;
+    let start = (from.0 + stub, from.1);
+    let goal = if up { (end.0, end.1 + stub) } else { (end.0 - stub, end.1) };
+    let step = size * 0.5;
+    // A little to the left of everything there is still a way.
+    let axis = |from: i32, to: f64, more: Vec<f64>| {
+        let mut v: Vec<f64> = (from..=(to / step) as i32).map(|i| i as f64 * step).filter(|v| more.iter().all(|m| (m - v).abs() > step * 0.45)).chain(more.iter().copied()).collect();
+        v.sort_by(f64::total_cmp);
+        v.dedup();
+        v
+    };
+    let (xs, ys) = {
+        // The turns of its own other ways are places to turn as well.
+        let turns = || own.iter().filter(|w| w.len() > 2).flat_map(|w| &w[1..w.len() - 1]);
+        let near = |v: f64, a: f64, b: f64| v != a && v != b && ((v - a).abs() < 0.01 || (v - b).abs() < 0.01);
+        (axis(-1, wide.max(goal.0).max(start.0), turns().map(|p| p.0).filter(|v| !near(*v, start.0, goal.0)).chain([start.0, goal.0]).collect()),
+         axis(0, high.max(goal.1), turns().map(|p| p.1).filter(|v| !near(*v, start.1, goal.1)).chain([start.1, goal.1]).collect()))
+    };
+    let (w, h) = (xs.len(), ys.len());
+    let room = size * 0.35;
+    let mut wall = vec![false; w * h];
+    for b in blocks {
+        for (j, y) in ys.iter().enumerate().filter(|(_, y)| (**y - b.y).abs() < b.h / 2.0 + room) {
+            let _ = y;
+            for (i, _) in xs.iter().enumerate().filter(|(_, x)| (**x - b.x).abs() < b.w / 2.0 + room) { wall[j * w + i] = true }
+        }
+    }
+    // What a step to the right, and one down, costs more
+    let (mut right, mut down) = (vec![1.0; w * h], vec![1.0; w * h]);
+    let (mut over, mut under) = (vec![0.0; w * h], vec![0.0; w * h]);
+    let mut lay = |ways: &mut dyn Iterator<Item = &Vec<P>>, mine: bool| {
+        for s in ways.flat_map(|w| w.windows(2)) {
+            let (a, b) = ((s[0].0.min(s[1].0), s[0].1.min(s[1].1)), (s[0].0.max(s[1].0), s[0].1.max(s[1].1)));
+            let flat = b.0 - a.0 > b.1 - a.1;
+            let near = if mine { 0.1 } else { size * 0.3 };
+            for j in 0..h { for i in 0..w {
+                let (x, y) = (xs[i], ys[j]);
+                let n = j * w + i;
+                if flat {
+                    if (y - a.1).abs() < near && i + 1 < w && x < b.0 - 0.1 && xs[i + 1] > a.0 + 0.1 { right[n] = if mine { 0.25 } else { 9.0 } }
+                    if !mine && j + 1 < h && y < a.1 && ys[j + 1] >= a.1 && x > a.0 && x < b.0 { under[n] += size * 1.2 }
+                } else {
+                    if (x - a.0).abs() < near && j + 1 < h && y < b.1 - 0.1 && ys[j + 1] > a.1 + 0.1 { down[n] = if mine { 0.25 } else { 9.0 } }
+                    if !mine && i + 1 < w && x < a.0 && xs[i + 1] >= a.0 && y > a.1 && y < b.1 { over[n] += size * 1.2 }
+                }
+            } }
+        }
+    };
+    lay(&mut others.iter().copied(), false);
+    lay(&mut own.iter(), true);
+    let find = |v: &[f64], x: f64| v.iter().position(|a| *a == x).unwrap();
+    let (first, last) = (find(&ys, start.1) * w + find(&xs, start.0), find(&ys, goal.1) * w + find(&xs, goal.0));
+    // Directions: right, down, left, up
+    let mut best = vec![f64::INFINITY; w * h * 4];
+    let mut before = vec![usize::MAX; w * h * 4];
+    let mut open = std::collections::BinaryHeap::new();
+    let key = |c: f64| std::cmp::Reverse((c * 1000.0) as u64);
+    best[first * 4] = 0.0;
+    open.push((key(0.0), first * 4));
+    let into = if up { 3 } else { 0 };
+    let mut found = None;
+    while let Some((k, s)) = open.pop() {
+        if k < key(best[s]) { continue }
+        let (n, d) = (s / 4, s % 4);
+        // The last bit goes on into the block: anything but back is a way to arrive.
+        if n == last && d != (into + 2) % 4 { found = Some(s); break }
+        let (i, j) = (n % w, n / w);
+        for e in 0..4 {
+            if (e + 2) % 4 == d { continue }
+            let (to, cost) = match e {
+                0 if i + 1 < w => (n + 1, (xs[i + 1] - xs[i]) * right[n] + over[n]),
+                1 if j + 1 < h => (n + w, (ys[j + 1] - ys[j]) * down[n] + under[n]),
+                2 if i > 0 => (n - 1, (xs[i] - xs[i - 1]) * right[n - 1] + over[n - 1]),
+                3 if j > 0 => (n - w, (ys[j] - ys[j - 1]) * down[n - w] + under[n - w]),
+                _ => continue,
+            };
+            if wall[to] && to != last { continue }
+            let c = best[s] + cost + if e == d { 0.0 } else { size * 1.1 };
+            let t = to * 4 + e;
+            if c < best[t] - 1e-9 { best[t] = c; before[t] = s; open.push((key(c), t)) }
+        }
+    }
+    let mut way = vec![end];
+    match found {
+        Some(mut s) => loop {
+            way.push((xs[s / 4 % w], ys[s / 4 / w]));
+            if before[s] == usize::MAX { break }
+            s = before[s];
+        },
+        // Walled in: straight through is better than no wire.
+        None => way.extend([goal, (start.0, goal.1), start]),
+    }
+    way.push(from);
+    way.reverse();
+    straight(way)
 }
 
 pub struct Look<'a> {
@@ -421,7 +676,7 @@ pub fn draw(s: &Scheme, d: &Rc<Diagram>, plot: &Plot, at: NSPoint, scale: f64, k
     }
     NSGraphicsContext::restoreGraphicsState_class();
 }
-fn rounded(path: &NSBezierPath, l: &[P], r: f64) {
+pub fn rounded(path: &NSBezierPath, l: &[P], r: f64) {
     let p = |p: P| NSPoint::new(p.0, p.1);
     path.moveToPoint(p(l[0]));
     for w in l.windows(3) {
@@ -469,6 +724,25 @@ mod tests {
     struct Even;
     impl Measure for Even { fn width(&self, t: &str, _: Style, size: f64) -> f64 { t.chars().count() as f64 * size * 0.5 } }
 
+    fn check(s: &Scheme, blocks: &[Block], text: &str) {
+        for (i, a) in s.blocks.iter().enumerate() {
+            assert!(a.x - a.w / 2.0 >= -0.1 && a.x + a.w / 2.0 <= s.width + 0.1 && a.y - a.h / 2.0 >= 0.0 && a.y + a.h / 2.0 <= s.height, "{text}: {a:?}");
+            for b in &s.blocks[i + 1..] { assert!((a.x - b.x).abs() >= (a.w + b.w) / 2.0 || (a.y - b.y).abs() >= (a.h + b.h) / 2.0, "{text}: {a:?} {b:?}") }
+            for n in &s.nets { for l in &n.lines { for w in l.windows(2) {
+                assert!((w[0].0 - w[1].0).abs() < 0.6 || (w[0].1 - w[1].1).abs() < 0.6, "{text}: askew {w:?}");
+                let hits = w[0].0.min(w[1].0) < a.x + a.w / 2.0 - 1.0 && w[0].0.max(w[1].0) > a.x - a.w / 2.0 + 1.0 && w[0].1.min(w[1].1) < a.y + a.h / 2.0 - 1.0 && w[0].1.max(w[1].1) > a.y - a.h / 2.0 + 1.0;
+                let own = l.last() == Some(&w[1]);
+                assert!(!hits || own && a.round, "{text}: {w:?} runs through block {i} {a:?}");
+            } } }
+        }
+        // Nothing hangs in the air.
+        for n in &s.nets { for l in &n.lines {
+            let e = *l.last().unwrap();
+            assert!(n.ends.iter().any(|x| x.0 == e) || n.lines.iter().any(|o| (o[0].0 - e.0).abs() < 0.1 && (o[0].1 - e.1).abs() < 0.6), "{text}: loose end {e:?}");
+        } }
+        let ends: usize = s.nets.iter().map(|n| n.ends.len()).sum();
+        assert!(ends >= blocks.iter().map(|b| b.inputs.len()).sum::<usize>(), "{text}: a wire is missing");
+    }
     /// No block upon another, no wire through a block, every wire with right angles.
     #[test]
     fn tidy() {
@@ -483,23 +757,18 @@ mod tests {
             let s = Sheet { digits: 12, ..Default::default() };
             let View::Diagram(d, _) = s.run(text).0.pop().unwrap().view else { panic!("{text}") };
             let s = arrange(&d.blocks, &|i| d.signals[i].shown(), &Even, 16.0);
-            for (i, a) in s.blocks.iter().enumerate() {
-                assert!(a.x - a.w / 2.0 >= -0.1 && a.x + a.w / 2.0 <= s.width + 0.1 && a.y - a.h / 2.0 >= 0.0 && a.y + a.h / 2.0 <= s.height, "{text}: {a:?}");
-                for b in &s.blocks[i + 1..] { assert!((a.x - b.x).abs() >= (a.w + b.w) / 2.0 || (a.y - b.y).abs() >= (a.h + b.h) / 2.0, "{text}: {a:?} {b:?}") }
-                for n in &s.nets { for l in &n.lines { for w in l.windows(2) {
-                    assert!((w[0].0 - w[1].0).abs() < 0.6 || (w[0].1 - w[1].1).abs() < 0.6, "{text}: askew {w:?}");
-                    let hits = w[0].0.min(w[1].0) < a.x + a.w / 2.0 - 1.0 && w[0].0.max(w[1].0) > a.x - a.w / 2.0 + 1.0 && w[0].1.min(w[1].1) < a.y + a.h / 2.0 - 1.0 && w[0].1.max(w[1].1) > a.y - a.h / 2.0 + 1.0;
-                    let own = l.last() == Some(&w[1]);
-                    assert!(!hits || own && a.round, "{text}: {w:?} runs through block {i} {a:?}");
-                } } }
+            check(&s, &d.blocks, text);
+            // Every block moved to many places, alone and with another
+            for i in 0..s.blocks.len() {
+                for (n, by) in [(0.0, 60.0), (0.0, 110.0), (70.0, 90.0), (-60.0, 80.0), (-200.0, 130.0), (30.0, -20.0)].into_iter().enumerate() {
+                    if !s.free(i, (s.blocks[i].x + by.0).max(s.blocks[i].x.min(s.blocks[i].w / 2.0 + 20.8)), (s.blocks[i].y + by.1).max(s.blocks[i].h / 2.0 + 11.2), 16.0) { continue }
+                    let mut all = vec![(0.0, 0.0); s.blocks.len()];
+                    all[i] = by;
+                    if n == 1 { let k = (i + 1) % all.len(); if k != i { all[k] = (0.0, 260.0) } }
+                    let m = arrange(&d.blocks, &|i| d.signals[i].shown(), &Even, 16.0).moved(&all, 16.0, 700.0);
+                    check(&m, &d.blocks, &format!("{text}\n{i} by {by:?}"));
+                }
             }
-            // Nothing hangs in the air.
-            for n in &s.nets { for l in &n.lines {
-                let e = *l.last().unwrap();
-                assert!(n.ends.iter().any(|x| x.0 == e) || n.lines.iter().any(|o| (o[0].0 - e.0).abs() < 0.1 && (o[0].1 - e.1).abs() < 0.6), "{text}: loose end {e:?}");
-            } }
-            let ends: usize = s.nets.iter().map(|n| n.ends.len()).sum();
-            assert!(ends >= d.blocks.iter().map(|b| b.inputs.len()).sum::<usize>(), "{text}: a wire is missing");
         }
     }
 }

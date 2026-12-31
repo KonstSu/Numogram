@@ -73,6 +73,7 @@ pub fn names(lefts: &[Left]) -> Vec<String> {
 }
 /// A message with x'' in it instead of the name used inside
 pub fn plainly(s: &str) -> String {
+    let s = &s.replace("accum(", "int(");
     let mut parts = s.split(PRIME);
     let first = parts.next().unwrap_or("").to_string();
     parts.fold(first, |out, p| {
@@ -122,6 +123,12 @@ impl Signal {
         pretty(&sym(self.name.as_str()), "")
     }
 }
+type Read = dyn Fn(&str, &[String]) -> Option<Ex>;
+#[derive(Clone)]
+pub struct Reader(pub Rc<Read>);
+impl std::fmt::Debug for Reader {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Reader") }
+}
 #[derive(Debug)]
 pub struct Diagram {
     pub time: String,
@@ -130,6 +137,8 @@ pub struct Diagram {
     pub span: (f64, f64),
     pub signals: Vec<Signal>,
     pub blocks: Vec<Block>,
+    /// Reads a right side in its scope; the names are known besides.
+    pub read: Reader,
     model: Model,
     run: Run,
     values: RefCell<Vec<f64>>,
@@ -268,7 +277,7 @@ pub struct Asked {
     pub to: eval::Quantity,
 }
 /// Works the lines out. A mistake comes with the line it is in.
-pub fn make(asked: &Asked, lines: &[Line]) -> Result<Diagram, (usize, String)> {
+pub fn make(asked: &Asked, lines: &[Line], read: Reader) -> Result<Diagram, (usize, String)> {
     let last = lines.last().map_or(0, |l| l.at);
     let (t0, t1) = (float(&asked.from.v), float(&asked.to.v));
     eval::same(&asked.from, &asked.to, "join").map_err(|e| (last, plot::said(e)))?;
@@ -412,7 +421,7 @@ pub fn make(asked: &Asked, lines: &[Line]) -> Result<Diagram, (usize, String)> {
     let run = solve(&model, t0, t1).map_err(|e| (last, e))?;
     let signals: Vec<Signal> = lines.iter().flat_map(|l| names(std::slice::from_ref(&l.left))).map(|x| Signal { dim: known[&x].unwrap(), place: place(&x), name: x }).collect();
     let blocks = blocks(lines, &signals, &asked.time);
-    Ok(Diagram { time: asked.time.clone(), tdim, tshown: asked.to.shown.clone(), span: (t0, t1), signals, blocks, values: RefCell::new(vec![0.0; model.count]), model, run })
+    Ok(Diagram { time: asked.time.clone(), tdim, tshown: asked.to.shown.clone(), span: (t0, t1), signals, blocks, read, values: RefCell::new(vec![0.0; model.count]), model, run })
 }
 
 /// Dormand and Prince, 5th order with the 4th as a check of every step.
@@ -511,6 +520,21 @@ impl Diagram {
         Ok(found)
     }
     /// For the terminal: where the signals end.
+    /// A name for a block that lasts while others come and go: its signal, or what it is and in the line of which signal
+    pub fn key(&self, i: usize) -> String {
+        let b = &self.blocks;
+        let name = |s: usize| plainly(&self.signals[s].name);
+        if let Some(s) = b[i].signal { return name(s) }
+        let is = |b: &Block| match &b.kind {
+            Kind::Sum => "Σ".into(),
+            Kind::Times => "×".into(),
+            // Numbers get changed; names stay.
+            Kind::Source(e) | Kind::Pass(e) => match e { Ex::Sym(s) => s.to_string(), Ex::Num(_) => "k".into(), _ => "f".into() },
+        };
+        let (line, what) = (b[i..].iter().find_map(|b| b.signal), is(&b[i]));
+        let before = b[..i].iter().rev().take_while(|b| b.signal.is_none()).filter(|b| is(b) == what).count();
+        format!("{}:{what}{}", line.map_or(String::new(), name), if before > 0 { (before + 1).to_string() } else { String::new() })
+    }
     pub fn text(&self) -> String {
         let end = *self.run.t.last().unwrap();
         let of = |v: f64, dim: Dim| eval::show(&eval::Quantity { v: crate::num::parse(&format!("{v:e}")), dim, shown: None }, 5).text();
@@ -537,96 +561,156 @@ pub struct Block {
     pub inputs: Vec<(usize, bool)>,
     /// The signal that comes out, if it has a name.
     pub signal: Option<usize>,
+    /// Where it stands in the text; an integral that x' = … implies stands nowhere.
+    pub spot: Option<Spot>,
+    /// What to change in it: a factor, a transfer function
+    pub label: Option<Spot>,
+    /// Where each input stands. None: it stands more than once, or deep inside.
+    pub ports: Vec<Option<Spot>>,
+}
+/// A part of the right side of a line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spot {
+    /// Line of the body, from 0
+    pub row: usize,
+    /// Which part of which part
+    pub path: Vec<u8>,
+    /// A minus this deep inside, always leftmost, is drawn as a sign at the sum and does not belong to the value.
+    pub minus: Option<usize>,
 }
 #[derive(Clone)]
 enum From {
     Block(usize),
     Signal(String),
 }
-/// A product without the minus in front of it
-fn positive(e: &Ex) -> Option<Ex> {
-    let inner = |a: &Ex| match a { Ex::Neg(a) => Some((**a).clone()), a => positive(a) };
+/// A product without the minus in front of it, and how deep that stood
+pub fn positive(e: &Ex) -> Option<(Ex, usize)> {
+    let inner = |a: &Ex| match a { Ex::Neg(a) => Some(((**a).clone(), 1)), a => positive(a).map(|(e, k)| (e, k + 1)) };
     match e {
-        Ex::Mul(a, b) => Some(Ex::Mul(Rc::new(inner(a)?), b.clone())),
-        Ex::Div(a, b) => Some(Ex::Div(Rc::new(inner(a)?), b.clone())),
+        Ex::Mul(a, b) => inner(a).map(|(a, k)| (Ex::Mul(Rc::new(a), b.clone()), k)),
+        Ex::Div(a, b) => inner(a).map(|(a, k)| (Ex::Div(Rc::new(a), b.clone()), k)),
         _ => None,
     }
 }
 struct Builder<'a> {
     signals: &'a [Signal],
     time: &'a str,
-    made: Vec<(Kind, Vec<(From, bool)>, Option<usize>)>,
+    made: Vec<Made>,
+    row: usize,
+    hidden: Vec<Vec<u8>>,
+}
+struct Made {
+    kind: Kind,
+    inputs: Vec<(From, bool)>,
+    signal: Option<usize>,
+    spot: Option<Spot>,
+    label: Option<Spot>,
+    ports: Vec<Option<Spot>>,
 }
 impl Builder<'_> {
-    fn add(&mut self, kind: Kind, inputs: Vec<(From, bool)>) -> From {
-        self.made.push((kind, inputs, None));
+    fn add(&mut self, kind: Kind, inputs: Vec<(From, bool)>, at: Option<&[u8]>, ports: Vec<Option<Vec<u8>>>) -> From {
+        let ports = ports.into_iter().map(|p| p.map(|p| self.spot(&p))).collect();
+        let spot = at.map(|p| self.spot(p));
+        self.made.push(Made { kind, inputs, signal: None, label: spot.clone(), spot, ports });
         From::Block(self.made.len() - 1)
+    }
+    fn spot(&self, path: &[u8]) -> Spot {
+        let minus = self.hidden.iter().find(|h| h.starts_with(path)).map(|h| h.len() - path.len());
+        Spot { row: self.row, path: path.to_vec(), minus }
+    }
+    /// The way to a part, past a minus that was taken away.
+    fn part(&self, at: &[u8], i: u8) -> Vec<u8> {
+        let mut p = at.to_vec();
+        p.push(i);
+        if self.hidden.contains(&p) { p.push(0) }
+        p
     }
     fn within(&self, e: &Ex) -> Vec<String> {
         let mut found = vec![];
         e.each(&mut |e| if let Ex::Sym(s) = e && self.signals.iter().any(|x| *x.name == **s) && !found.contains(&s.to_string()) { found.push(s.to_string()) });
         found
     }
-    fn terms(&mut self, e: &Ex, minus: bool, out: &mut Vec<(From, bool)>) {
+    fn terms(&mut self, e: &Ex, at: &[u8], minus: bool, out: &mut Vec<((From, bool), Option<Vec<u8>>)>) {
         match e {
-            Ex::Add(a, b) => { self.terms(a, minus, out); self.terms(b, minus, out) }
-            Ex::Sub(a, b) => { self.terms(a, minus, out); self.terms(b, !minus, out) }
-            Ex::Neg(a) => self.terms(a, !minus, out),
+            Ex::Add(a, b) => { self.terms(a, &self.part(at, 0), minus, out); self.terms(b, &self.part(at, 1), minus, out) }
+            Ex::Sub(a, b) => { self.terms(a, &self.part(at, 0), minus, out); self.terms(b, &self.part(at, 1), !minus, out) }
+            Ex::Neg(a) => self.terms(a, &self.part(at, 0), !minus, out),
             // −g sin θ/l is taken away, and needs no block for its sign.
-            e if let Some(e) = positive(e) => self.terms(&e, !minus, out),
-            e => { let f = self.build(e); out.push((f, minus)) }
+            e if let Some((e, deep)) = positive(e) => {
+                self.hidden.push([at, &vec![0; deep]].concat());
+                self.terms(&e, at, !minus, out)
+            }
+            e => { let f = self.build(e, at); out.push(((f, minus), Some(at.to_vec()))) }
         }
     }
-    fn build(&mut self, e: &Ex) -> From {
-        if self.within(e).is_empty() && !e.any(&|e| matches!(e, Ex::Call(f, _) if ["accum", "tf"].contains(&&**f))) { return self.add(Kind::Source(pretty(e, self.time)), vec![]) }
-        let quiet = |s: &Self, e: &Ex| s.within(e).is_empty() && !e.any(&|e| matches!(e, Ex::Call(f, _) if ["accum", "tf"].contains(&&**f)) || *e == sym(s.time));
-        let through = |s: &mut Self, label: Ex, inner: &Ex| { let i = s.build(inner); s.add(Kind::Pass(label), vec![(i, false)]) };
+    fn build(&mut self, e: &Ex, at: &[u8]) -> From {
+        let grows = |e: &Ex| e.any(&|e| matches!(e, Ex::Call(f, _) if ["accum", "tf"].contains(&&**f)));
+        // A 0 that waits for a wire: 0 + 0, 2*0, sin(0)
+        let open = match e { Ex::Add(a, b) | Ex::Mul(a, b) => **a == n("0") || **b == n("0"), Ex::Call(_, a) => a.len() == 1 && a[0] == n("0"), _ => false };
+        if self.within(e).is_empty() && !grows(e) && !open { return self.add(Kind::Source(pretty(e, self.time)), vec![], Some(at), vec![]) }
+        let quiet = |s: &Self, e: &Ex| s.within(e).is_empty() && !grows(e) && !e.any(&|e| *e == sym(s.time));
+        // The part that goes in, and the part that is the number to change
+        let through = |s: &mut Self, label: Ex, inner: &Ex, i: u8, change: Option<u8>| {
+            let p = s.part(at, i);
+            let from = s.build(inner, &p);
+            let made = s.add(Kind::Pass(label), vec![(from, false)], Some(at), vec![Some(p)]);
+            if let Some(c) = change { let c = s.spot(&s.part(at, c)); s.made.last_mut().unwrap().label = Some(c) }
+            made
+        };
         match e {
             Ex::Sym(s) => From::Signal(s.to_string()),
             Ex::Add(a, b) | Ex::Sub(a, b) if !b.percent() || matches!((&**a, &**b), (Ex::Sym(_), Ex::Sym(_))) => {
                 let mut t = vec![];
-                self.terms(e, false, &mut t);
-                self.add(Kind::Sum, t)
+                self.terms(e, at, false, &mut t);
+                let (inputs, ports) = t.into_iter().unzip();
+                self.add(Kind::Sum, inputs, Some(at), ports)
             }
-            Ex::Neg(a) => through(self, Ex::Neg(Rc::new(n("1"))), a),
-            Ex::Mul(a, b) if quiet(self, a) => through(self, pretty(a, self.time), b),
-            Ex::Mul(a, b) if quiet(self, b) => through(self, pretty(b, self.time), a),
-            Ex::Mul(a, b) => { let i = vec![(self.build(a), false), (self.build(b), false)]; self.add(Kind::Times, i) }
-            Ex::Div(a, b) if quiet(self, b) => through(self, Ex::Div(Rc::new(n("1")), Rc::new(pretty(b, self.time))), a),
-            Ex::Call(f, a) if &**f == "accum" => through(self, sym("∫"), &a[0]),
-            Ex::Call(f, a) if &**f == "tf" && a.len() == 2 => through(self, pretty(&a[0], self.time), &a[1]),
+            Ex::Neg(a) => through(self, Ex::Neg(Rc::new(n("1"))), a, 0, None),
+            Ex::Mul(a, b) if quiet(self, a) && **a != n("0") => through(self, pretty(a, self.time), b, 1, Some(0)),
+            Ex::Mul(a, b) if quiet(self, b) && **b != n("0") => through(self, pretty(b, self.time), a, 0, Some(1)),
+            Ex::Mul(a, b) => {
+                let (p, q) = (self.part(at, 0), self.part(at, 1));
+                let i = vec![(self.build(a, &p), false), (self.build(b, &q), false)];
+                self.add(Kind::Times, i, Some(at), vec![Some(p), Some(q)])
+            }
+            Ex::Div(a, b) if quiet(self, b) => through(self, Ex::Div(Rc::new(n("1")), Rc::new(pretty(b, self.time))), a, 0, Some(1)),
+            Ex::Call(f, a) if &**f == "accum" => through(self, sym("∫"), &a[0], 0, None),
+            Ex::Call(f, a) if &**f == "tf" && a.len() == 2 => through(self, pretty(&a[0], self.time), &a[1], 1, Some(0)),
             // One value goes in, whatever it is made of.
-            Ex::Call(f, a) if a.len() == 1 => through(self, sym(&**f), &a[0]),
+            Ex::Call(f, a) if a.len() == 1 => through(self, sym(&**f), &a[0], 0, None),
             e => {
-                let i = self.within(e).into_iter().map(|s| (From::Signal(s), false)).collect();
-                self.add(Kind::Pass(pretty(e, self.time)), i)
+                let i: Vec<_> = self.within(e).into_iter().map(|s| (From::Signal(s), false)).collect();
+                let ports = vec![None; i.len()];
+                self.add(Kind::Pass(pretty(e, self.time)), i, Some(at), ports)
             }
         }
     }
 }
 fn blocks(lines: &[Line], signals: &[Signal], time: &str) -> Vec<Block> {
-    let mut b = Builder { signals, time, made: vec![] };
+    let mut b = Builder { signals, time, made: vec![], row: 0, hidden: vec![] };
     let mut outputs: HashMap<String, usize> = HashMap::new();
     let number = |x: &str| signals.iter().position(|s| s.name == x);
     for l in lines {
         let (name, steps) = match &l.left { Left::Signal(x) => (x, 0), Left::Rate(x, k) => (x, *k), Left::Start(..) => continue };
-        let mut out = b.build(&l.typed);
+        b.row = l.at - 1;
+        b.hidden.clear();
+        let mut out = b.build(&l.typed, &[]);
         for i in (0..steps).rev() {
-            out = b.add(Kind::Pass(sym("∫")), vec![(out, false)]);
+            // Only the first of them takes in what stands in the line.
+            out = b.add(Kind::Pass(sym("∫")), vec![(out, false)], None, vec![(i + 1 == steps).then(Vec::new)]);
             let From::Block(k) = out else { unreachable!() };
-            b.made[k].2 = number(&rate(name, i));
+            b.made[k].signal = number(&rate(name, i));
             outputs.insert(rate(name, i), k);
         }
         if steps == 0 {
             // y = u: a wire with a second name
-            if let From::Signal(_) = out { out = b.add(Kind::Pass(n("1")), vec![(out, false)]) }
+            if let From::Signal(_) = out { out = b.add(Kind::Pass(n("1")), vec![(out, false)], None, vec![Some(vec![])]) }
             let From::Block(k) = out else { unreachable!() };
-            b.made[k].2 = number(name);
+            b.made[k].signal = number(name);
             outputs.insert(name.clone(), k);
         }
     }
-    let Builder { made, .. } = b;
-    made.into_iter().map(|(kind, inputs, signal)| Block { kind, signal, inputs: inputs.into_iter().map(|(f, m)| (match f { From::Block(k) => k, From::Signal(s) => outputs[&s] }, m)).collect() }).collect()
+    b.made.into_iter().map(|m| Block { kind: m.kind, signal: m.signal, spot: m.spot, label: m.label, ports: m.ports, inputs: m.inputs.into_iter().map(|(f, minus)| (match f { From::Block(k) => k, From::Signal(s) => outputs[&s] }, minus)).collect() }).collect()
 }
 
 #[cfg(test)]

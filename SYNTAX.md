@@ -159,6 +159,7 @@ as blocks and wires, and their course is drawn. Everything of the sheet can be u
 - `diagram((y, u), t = 0..20)` draws only these signals. Else it is the last one, with those that have the same unit.
 - With units, time needs one too: `t = 0..20 s`; then `int` of volts gives volts times seconds.
 - A loop needs something with a memory, an `int` or a `tf`: `y = 1 - y` alone is no signal.
+- `0 + 0`, `2*0` or `int(0)`: the 0 waits for a wire.
 - Behind a / everything up to the next sign with spaces belongs below, as in the whole language: write `-g sin θ / l` or `8/3*z`.
 
 ## Read as well

@@ -139,7 +139,8 @@ pub fn clash(a: &Dim, b: &Dim, what: &str) -> No {
 
 pub type C = Result<(Node, Dim), String>;
 pub fn compile(e: &Ex, vars: &[(String, Dim)]) -> C {
-    if !e.any(&|e| matches!(e, Ex::Sym(s) if vars.iter().any(|v| *v.0 == **s))) {
+    // A step is known only here, even that of a number.
+    if !e.any(&|e| matches!(e, Ex::Sym(s) if vars.iter().any(|v| *v.0 == **s)) || matches!(e, Ex::Call(f, _) if &**f == "step")) {
         return match eval::eval(e) {
             Ok(q) => Ok((K(float(&q.v)), q.dim)),
             Err(No::NotReal) => Ok((K(f64::NAN), NONE)),

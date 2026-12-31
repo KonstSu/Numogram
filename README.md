@@ -38,7 +38,11 @@ The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h ->
 - A unit counts as one only behind a number: `5 V`, but `V` alone is a name. After `C = 100 nF` the text `3 C` means the
   variable, with a note; the long name `coulomb` is always the unit.
 - **Diagrams**: `diagram(t = 0..20)` and its signals on indented lines below, see SYNTAX.md. Wires have the colours of their curves; the
-  pointer on a wire with a name shows its signal. Solved in the app itself (Dormand–Prince, relative error 1e-7 a step). A system whose parts differ in speed
+  pointer on a wire with a name shows its signal. **With the mouse**: drag a block to move it; drag from its right end, or from a wire, to a
+  block (goes in; into Σ and × as one more), to a wire (is added) or into the open (choose what comes there); drag a tool from the row above
+  onto a wire, a block or a free place, or click it for what is chosen; ⌫ takes the chosen block out or cuts the wire; double click chooses its
+  text; right click for the rest. Each of these changes only the text of the lines, ⌘Z takes it back. Where blocks were moved to stands at
+  the end of the notebook file; ⌘Z does not undo a move, *Arrange by Itself* does. Solved in the app itself (Dormand–Prince, relative error 1e-7 a step). A system whose parts differ in speed
   by more than about 1:100000 is refused, not guessed.
 - **Money**: `100 EUR -> RUR`. Rates of the day from [currency-api](https://github.com/fawazahmed0/exchange-api) (CC0, market rates, not those of a
   central bank). They are asked for only when a sheet has two currencies, stay in memory while the program runs, and are never written to the
@@ -61,6 +65,7 @@ The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h ->
 | `src/num.rs`, `units.rs`, `eval.rs` | numbers (astro-float), units, the quick path without Maxima |
 | `src/expr.rs` | reading the input and Maxima's answers, writing text, LaTeX and Maxima |
 | `src/sheet.rs` | lines, names, what goes to Maxima, its answers kept for the next start |
+| `src/edit.rs`, `hand.rs` | changes of a diagram as changes of its text; the mouse on it |
 | `src/diagram.rs`, `wires.rs` | signals over time: units, solver, blocks; their places and the ways of the wires |
 | `src/money.rs` | currencies and their rates of today |
 | `src/maxima.rs`, `prelude.mac` | the process: started when first needed, stopped after 2 idle minutes, when its result is no longer wanted, or after 20 s |

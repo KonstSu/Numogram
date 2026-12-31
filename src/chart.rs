@@ -185,6 +185,8 @@ fn readout(place: &Place, p: NSPoint, k: &Look, ux: &plot::Unit, uy: &plot::Unit
 /// A plot for a document: on white, in the colours for paper, with the window that it has on the screen.
 pub struct Printed {
     diagram: Option<Rc<Diagram>>,
+    /// How far its blocks were moved, in sizes of the text
+    moves: Vec<(f64, f64)>,
     plot: Rc<Plot>,
     window: Window,
     size: f64,
@@ -208,7 +210,7 @@ define_class!(
             let b = self.bounds();
             let mut top = 2.0;
             if let Some(d) = &p.diagram {
-                let s = wires::arrange(&d.blocks, &|i| d.signals[i].shown(), look.fonts, p.size);
+                let s = scheme(d, &p.moves, look.fonts, p.size);
                 let k = s.scale(b.size.width - 6.0);
                 let left = (b.size.width - s.width * k) / 2.0;
                 wires::draw(&s, d, &p.plot, NSPoint::new(left, top), k, &wires::Look { t: &t, fonts: look.fonts, size: p.size, hover: None, faint: false });
@@ -219,14 +221,18 @@ define_class!(
     }
 );
 /// PDF keeps its lines at every size; PNG has three dots for a point.
-pub fn printed(plot: &Rc<Plot>, diagram: Option<&Rc<Diagram>>, window: Window, shape: f64, pdf: bool, mtm: MainThreadMarker) -> Option<Retained<NSData>> {
+fn scheme(d: &Diagram, moves: &[(f64, f64)], fonts: &Fonts, size: f64) -> wires::Scheme {
+    let by: Vec<_> = moves.iter().map(|m| (m.0 * size, m.1 * size)).collect();
+    wires::arrange(&d.blocks, &|i| d.signals[i].shown(), fonts, size).moved(&by, size, 454.0)
+}
+pub fn printed(plot: &Rc<Plot>, diagram: Option<(&Rc<Diagram>, &[(f64, f64)])>, window: Window, shape: f64, pdf: bool, mtm: MainThreadMarker) -> Option<Retained<NSData>> {
     let size = 12.0;
-    let above = diagram.map_or(0.0, |d| {
-        let s = wires::arrange(&d.blocks, &|i| d.signals[i].shown(), &Fonts::new(size), size);
+    let above = diagram.map_or(0.0, |(d, moves)| {
+        let s = scheme(d, moves, &Fonts::new(size), size);
         s.height * s.scale(454.0) + size
     });
     let r = rect(0.0, 0.0, 460.0, (460.0 * shape + above).round());
-    let v = PrintedView::alloc(mtm).set_ivars(Printed { diagram: diagram.cloned(), plot: plot.clone(), window, size });
+    let v = PrintedView::alloc(mtm).set_ivars(Printed { diagram: diagram.map(|d| d.0.clone()), moves: diagram.map_or(vec![], |d| d.1.to_vec()), plot: plot.clone(), window, size });
     // SAFETY: the designated initialiser of NSView
     let v: Retained<PrintedView> = unsafe { msg_send![super(v), initWithFrame: r] };
     if pdf { return Some(v.dataWithPDFInsideRect(r)) }

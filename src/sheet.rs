@@ -371,6 +371,16 @@ impl Sheet {
         let mut bound = own.clone();
         bound.extend([asked.time.clone(), "s".into()]);
         let names = Within(&scope, &bound);
+        let read = {
+            let (env, external, bound) = (env.clone(), self.external.clone(), bound.clone());
+            diagram::Reader(Rc::new(move |s: &str, more: &[String]| {
+                let all = [&bound[..], more].concat();
+                match expr::parse(&diagram::readable(s), &Within(&Scope(env.clone(), external.clone()), &all)) {
+                    Ok(expr::Parsed { what: Statement::Expr(e), unclosed: false, .. }) => Some(e),
+                    _ => None,
+                }
+            }))
+        };
         let mut lines = vec![];
         for (at, left, right) in split {
             let e = match expr::parse(&right, &names) {
@@ -397,7 +407,7 @@ impl Sheet {
         if let Some(e) = first { return Err(e) }
         let key = format!("{}{:?}{:?}{}", asked.time, asked.from, asked.to, lines.iter().map(|l| format!("{:?}{:?}{:?}\n", l.left, l.typed, l.right)).collect::<String>());
         let known = self.solved.borrow().get(&key).cloned();
-        let d = match known { Some(d) => d, None => Rc::new(diagram::make(&asked, &lines).map_err(|(at, s)| fault(at, s))?) };
+        let d = match known { Some(d) => d, None => Rc::new(diagram::make(&asked, &lines, read).map_err(|(at, s)| fault(at, s))?) };
         solved.insert(key, d.clone());
         let which = d.chosen(&wish).map_err(|e| fault(0, e))?;
         let p = Rc::new(plot::signals(&d, &which));
