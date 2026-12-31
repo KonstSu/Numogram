@@ -112,6 +112,9 @@ pub struct App {
     drag: Cell<Option<(usize, Part, NSPoint)>>,
     /// Whether the running scroll belongs to an axis, and when it last moved.
     wheel: Cell<Option<(bool, Instant)>>,
+    /// Exchange rates: whether they are being asked for, and when they last were.
+    fetching: Cell<bool>,
+    fetched: Cell<Option<Instant>>,
     hotkey: RefCell<Option<HotKey>>,
     copied: Cell<Option<usize>>,
     window: OnceCell<Retained<NSWindow>>,
@@ -264,6 +267,11 @@ define_class!(
     unsafe impl NSApplicationDelegate for Delegate {
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn last(&self, _: &NSApplication) -> bool { true }
+        #[unsafe(method(applicationDidBecomeActive:))]
+        fn active(&self, _: &NSNotification) {
+            // A sheet left open since yesterday
+            if let Some(a) = app() { a.ask_rates() }
+        }
         #[unsafe(method(applicationWillTerminate:))]
         fn quit(&self, _: &NSNotification) {
             if let Some(a) = app() {
@@ -755,6 +763,7 @@ impl App {
         let t = Instant::now();
         let (rows, wanted) = self.sheet.borrow().run(&self.text());
         time("  run", t);
+        self.ask_rates();
         self.maxima.want(wanted.iter().cloned().collect());
         let mut sent = HashSet::new();
         {
@@ -786,6 +795,30 @@ impl App {
         self.arrange();
         if busy || fresh { self.animate() }
         if let Some(s) = self.status.get() { s.setNeedsDisplay(true) }
+    }
+    /// Gets the exchange rates of today, if this sheet needs them and has none.
+    fn ask_rates(&self) {
+        let fresh = matches!(&self.sheet.borrow().rates, Some(Ok(r)) if r.fresh());
+        if !crate::money::used() || fresh || self.fetching.get() || self.fetched.get().is_some_and(|t| t.elapsed().as_secs() < 15) { return }
+        self.fetching.set(true);
+        std::thread::spawn(|| {
+            let got = crate::money::fetch();
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                let Some(a) = app() else { return };
+                a.fetching.set(false);
+                a.fetched.set(Some(Instant::now()));
+                let failed = got.is_err();
+                a.sheet.borrow_mut().rates = Some(got.map(Rc::new));
+                a.refresh();
+                // The connection may come back.
+                if failed {
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_secs(20));
+                        dispatch2::DispatchQueue::main().exec_async(|| if let Some(a) = app() { a.ask_rates() });
+                    });
+                }
+            });
+        });
     }
     fn animate(&self) {
         let mut p = self.pulse.borrow_mut();
@@ -1910,7 +1943,7 @@ pub fn run() {
         has_maxima: maxima::program().is_some(),
         folder, maxima, started,
         shown: RefCell::default(), styled: RefCell::default(), bases: RefCell::default(), dressed: RefCell::default(), before_first: Cell::new(0.0), edited: Cell::new(None),
-        plots: RefCell::default(), windows: RefCell::new(settings.windows.clone()), hover: Cell::new(None), drag: Cell::new(None), wheel: Cell::new(None), hotkey: RefCell::new(None),
+        plots: RefCell::default(), windows: RefCell::new(settings.windows.clone()), hover: Cell::new(None), drag: Cell::new(None), wheel: Cell::new(None), fetching: Cell::new(false), fetched: Cell::new(None), hotkey: RefCell::new(None),
         hits: RefCell::default(), copied: Cell::new(None), pulse: RefCell::default(), waiting: Cell::new(None), typing: Cell::new(false),
         window: OnceCell::new(), view: OnceCell::new(), scroll: OnceCell::new(), side: OnceCell::new(), status: OnceCell::new(), list: OnceCell::new(),
         drawn: Cell::new(false), delegate: delegate.clone(),

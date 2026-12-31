@@ -57,8 +57,12 @@ pub fn find(word: &str, after_number: bool, own_names: &[String], functions: &[F
         for (g, n) in catalog::SIGNS { if let Some(r) = fits(n) { add(2 + r, g.to_string(), g.to_string(), n, "sign") } }
     }
     if after_number && !letter {
-        for (group, units) in catalog::UNITS {
+        for (group, units) in catalog::UNITS.iter().filter(|g| g.0 != "MONEY") {
             for u in *units { if u.starts_with(w) || (w == "u" && u.starts_with('µ')) || (w == "o" && *u == "Ω") { add(if *u == w { 0 } else { 1 }, u.to_string(), u.to_string(), &group.to_lowercase(), "unit") } }
+        }
+        // eu finds EUR; one small letter is rather the beginning of m or km
+        if w.len() > 1 || w.chars().all(char::is_uppercase) {
+            for c in crate::money::all().filter(|c| c.starts_with(&w.to_uppercase())) { add(2, c.into(), c.into(), crate::money::long_name(c), "currency") }
         }
     }
     if letter || w.chars().count() < 2 { return ranked(found) }

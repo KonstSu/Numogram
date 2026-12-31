@@ -4,6 +4,7 @@ use crate::{
     eval::{self, No},
     expr::{self, Ex, Names, Statement, Trouble, call, sym},
     maxima::{Answers, Reply, assumption, readable},
+    money,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -76,6 +77,8 @@ pub struct Sheet {
     pub digits: usize,
     pub answers: Answers,
     pub cache: HashMap<String, Reply>,
+    /// Exchange rates of today, or why there are none.
+    pub rates: money::Known,
     /// Functions of Maxima and the packages they need.
     pub external: External,
 }
@@ -104,6 +107,7 @@ pub fn remark(line: &str) -> Option<usize> {
 impl Sheet {
     /// Results of all lines, and what to ask Maxima.
     pub fn run(&self, text: &str) -> (Vec<Row>, Vec<String>) {
+        money::begin(text.split('\n').map(code), &self.rates);
         let mut env: Env = Rc::new(HashMap::new());
         let mut wanted = vec![];
         let rows = text.split('\n').map(|line| self.line(line, &mut env, &mut wanted)).collect();
@@ -138,7 +142,15 @@ impl Sheet {
             Err(_) => (None, None),
         };
         let input = parsed.as_ref().ok().map(|p| match &p.what { Statement::Expr(e) | Statement::Var(_, e) | Statement::Fun(_, _, e) => e.text() });
+        let asked = wanted.len();
         let mut row = self.parsed(code, parsed, env, wanted);
+        if money::missed() {
+            // Without the rates nothing here counts, whatever came out.
+            wanted.truncate(asked);
+            let (view, def) = match &self.rates { Some(Err(e)) => (View::Error(e.clone(), false), Def::Broken), _ => (View::Pending, Def::Waiting) };
+            if let Some(n) = &defines { Rc::make_mut(env).insert(n.clone(), def); }
+            return Row { typed, defines, ..Row::new(view) };
+        }
         row.plain = row.approx.is_none() && row.notes.is_empty() && row.result.as_ref().is_some_and(|r| Some(r.text()) == input);
         Row { typed, defines, ..row }
     }
@@ -217,6 +229,7 @@ impl Sheet {
             },
         };
         let mut notes = found.notes;
+        if money::used() && let Some(Ok(r)) = &self.rates && exchanges(&resolved) { notes.push(format!("rates of {}, currency-api", r.date)) }
         for h in &p.hidden {
             let long = crate::units::long_name(h);
             notes.push(if long.is_empty() || long == h { format!("{h} is your variable here, not the unit") } else { format!("{h} is your variable here. The unit: {long}") });
@@ -314,6 +327,8 @@ impl Sheet {
                     _ => constant(s).unwrap_or_else(|| e.clone()),
                 },
             },
+            // EUR -> RUB asks for the rate itself
+            Ex::Conv(a, u) if let Ex::Sym(s) = &**a && money::code(s).is_some() && !env.contains_key(&**s) && !bound.iter().any(|b| **b == **s) => Ex::Conv(Rc::new(Ex::Unit(s.clone())), u.clone()),
             Ex::Call(n, args) if &**n == "index" && matches!(args.first(), Some(Ex::Sym(_))) => {
                 let Ex::Sym(s) = &args[0] else { unreachable!() };
                 let at: Vec<Ex> = args[1..].iter().map(|a| self.resolved(a, env, bound, within, stop)).collect();
@@ -383,7 +398,7 @@ impl Sheet {
         let symbolic = !e.free().is_empty() || e.any(&|e| matches!(e, Ex::Call(n, _) if expr::symbolic(n)) || matches!(e, Ex::List(_)));
         if !symbolic {
             let to_radix = match e { Ex::Conv(_, t) => match &**t { Ex::Sym(s) => Some(s.clone()), _ => None }, _ => None };
-            let value = eval::eval(e).and_then(|q| match &to_radix { Some(t) => eval::radix(&q, t), None => Ok(eval::show(&q, self.digits)) });
+            let value = eval::eval(e).and_then(|q| match &to_radix { Some(t) => eval::radix(&q, t), None => Ok(eval::show(&q, self.digits_of(&q, e))) });
             match value {
                 Ok(result) => return Ok(Found { result, approx: None, notes: vec![], asked: vec![], cas: false, question: None }),
                 Err(No::Wrong(s)) => return Err(Stop::Wrong(s)),
@@ -440,6 +455,13 @@ impl Sheet {
                 Ok(Found { approx: about.filter(|a| *a != r), result: r, notes, asked, cas: true, question: None })
             }
         }
+    }
+    /// An exchanged amount is not known to twelve digits: cents, or six digits of a small one.
+    fn digits_of(&self, q: &eval::Quantity, e: &Ex) -> usize {
+        if q.dim != crate::units::MONEY || !exchanges(e) { return self.digits }
+        let v = q.shown.as_ref().map_or(q.v.clone(), |s| crate::num::div(&q.v, &s.factor));
+        let whole = crate::num::decimal(&v, 6).2 + 1;
+        self.digits.min(if whole >= 2 { whole as usize + 2 } else { 6 })
     }
     /// The same with every part that has a value as a decimal number; None if nothing has.
     fn numbers(&self, e: &Ex) -> Option<Ex> {
@@ -503,6 +525,12 @@ pub fn constant(name: &str) -> Option<Ex> {
     let v = Ex::Val(Rc::new(q), Rc::new(e));
     CONSTANTS.with(|c| c.borrow_mut().insert(name, v.clone()));
     Some(v)
+}
+/// Whether more than one currency is in it.
+fn exchanges(e: &Ex) -> bool {
+    let mut all = Default::default();
+    money::inside(e, &mut all);
+    all.len() > 1
 }
 fn names_in(e: &Ex) -> Vec<String> {
     match e {

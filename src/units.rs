@@ -1,10 +1,17 @@
 //! Units: names, prefixes, and the choice of a unit for a result.
-use crate::num::{self, Num};
+use crate::{
+    money,
+    num::{self, Num},
+};
 
-/// Powers of m, kg, s, A, K, mol, cd and bit, in twelfths, so that roots work.
-pub type Dim = [i32; 8];
-pub const NONE: Dim = [0; 8];
-pub const BASE: [&str; 8] = ["m", "kg", "s", "A", "K", "mol", "cd", "bit"];
+/// Powers of m, kg, s, A, K, mol, cd, bit and money, in twelfths, so that roots work.
+pub type Dim = [i32; 9];
+pub const NONE: Dim = [0; 9];
+pub const MONEY: Dim = [0, 0, 0, 0, 0, 0, 0, 0, 12];
+/// The unit in which a dimension is counted; for money the first currency of the sheet.
+pub fn base(i: usize) -> &'static str {
+    ["m", "kg", "s", "A", "K", "mol", "cd", "bit"].get(i).copied().unwrap_or_else(money::base)
+}
 
 pub struct Unit {
     pub factor: Num,
@@ -66,7 +73,7 @@ const PREFIXES: &[(&str, i32)] = &[
 ];
 
 fn twelfths(d: [i32; 8]) -> Dim {
-    d.map(|x| x * 12)
+    std::array::from_fn(|i| d.get(i).map_or(0, |x| x * 12))
 }
 /// `ohm`, `Ohm` and `Ω` are one unit; the first form is the one to show.
 fn find(name: &str) -> Option<(&'static Entry, i32)> {
@@ -80,10 +87,14 @@ fn find(name: &str) -> Option<(&'static Entry, i32)> {
     })
 }
 pub fn known(name: &str) -> bool {
-    name == "deg" || name == "°" || name == "°F" || find(name).is_some()
+    name == "deg" || name == "°" || name == "°F" || find(name).is_some() || money::code(name).is_some()
+}
+#[cfg(test)]
+pub fn other(name: &str) -> bool {
+    find(name).is_none()
 }
 pub fn long_name(name: &str) -> &'static str {
-    find(name).map_or("", |(t, _)| t.4)
+    find(name).map_or_else(|| money::long_name(name), |(t, _)| t.4)
 }
 pub fn get(name: &str) -> Option<Unit> {
     if name == "deg" || name == "°" {
@@ -92,7 +103,7 @@ pub fn get(name: &str) -> Option<Unit> {
     if name == "°F" {
         return Some(Unit { factor: num::div(&num::int(5), &num::int(9)), dim: twelfths([0, 0, 0, 0, 1, 0, 0, 0]) });
     }
-    let (t, e) = find(name)?;
+    let Some((t, e)) = find(name) else { return money::factor(name).map(|factor| Unit { factor, dim: MONEY }) };
     Some(Unit { factor: num::mul(&num::parse(t.1), &num::power(&num::int(10), &num::int(e as i64))?), dim: twelfths(t.2) })
 }
 /// Exact factor as Maxima writes it.
@@ -102,7 +113,7 @@ pub fn exact(name: &str) -> Option<(String, Dim)> {
         "°F" => return Some(("(5/9)".into(), twelfths([0, 0, 0, 0, 1, 0, 0, 0]))),
         _ => {}
     }
-    let (t, e) = find(name)?;
+    let Some((t, e)) = find(name) else { return money::exact(name).map(|f| (f, MONEY)) };
     Some((format!("({}*10^({e}))", crate::expr::rational(t.1)), twelfths(t.2)))
 }
 /// Shift of a temperature scale in its own degrees.
@@ -116,10 +127,10 @@ pub fn offset(name: &str) -> Option<&'static str> {
 
 /// Parts of a unit to show: name and power in twelfths. The first may take a prefix.
 pub fn choose(dim: &Dim) -> (Vec<(&'static str, i32)>, bool) {
-    let name = |i: usize| BASE[i];
-    let used: Vec<usize> = (0..8).filter(|i| dim[*i] != 0).collect();
+    let name = base;
+    let used: Vec<usize> = (0..9).filter(|i| dim[*i] != 0).collect();
     if let [i] = used[..] && dim[i] == 12 {
-        return if i == 1 { (vec![("g", 12)], true) } else { (vec![(name(i), 12)], i != 4) };
+        return if i == 1 { (vec![("g", 12)], true) } else { (vec![(name(i), 12)], i != 4 && i != 8) };
     }
     let mut parts: Vec<_> = used.iter().map(|i| (name(*i), dim[*i])).collect();
     parts.sort_by_key(|p| p.1 < 0);
@@ -132,7 +143,7 @@ pub fn choose(dim: &Dim) -> (Vec<(&'static str, i32)>, bool) {
     }
     for t in TABLE[9..22].iter() {
         for sign in [1, -1] {
-            let rest: Vec<i32> = (0..8).map(|i| dim[i] - sign * t.2[i] * 12).collect();
+            let rest: Vec<i32> = (0..9).map(|i| dim[i] - sign * t.2.get(i).unwrap_or(&0) * 12).collect();
             if rest[1] != 0 || rest[2].abs() > 12 { continue }
             let c = 12 + rest.iter().map(|r| r.abs()).sum::<i32>() + if sign < 0 { 6 } else { 0 };
             if c >= cost { continue }
@@ -140,7 +151,7 @@ pub fn choose(dim: &Dim) -> (Vec<(&'static str, i32)>, bool) {
             named = sign > 0;
             parts = vec![(t.0, 12 * sign)];
             // Noise densities: V/√Hz instead of V·s^½
-            parts.extend((0..8).filter(|i| rest[*i] != 0).map(|i| if i == 2 && rest[2] == 6 { ("Hz", -6) } else { (name(i), rest[i]) }));
+            parts.extend((0..9).filter(|i| rest[*i] != 0).map(|i| if i == 2 && rest[2] == 6 { ("Hz", -6) } else { (name(i), rest[i]) }));
             parts.sort_by_key(|p| p.1 < 0);
         }
     }

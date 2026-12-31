@@ -9,6 +9,7 @@ mod hotkey;
 mod ink;
 mod layout;
 mod maxima;
+mod money;
 mod notebook;
 mod num;
 mod panel;
@@ -45,6 +46,10 @@ fn worked_out(text: &str, answers: &maxima::Answers) -> Vec<sheet::Row> {
     let m = maxima::Maxima::new(std::env::temp_dir().join("numogram-maxima"), move |q, r| drop(tell.send((q, r))));
     loop {
         let (rows, wanted) = s.run(text);
+        if money::used() && s.rates.is_none() {
+            s.rates = Some(money::fetch().map(Into::into));
+            continue;
+        }
         let missing: Vec<_> = wanted.iter().filter(|q| !s.cache.contains_key(*q)).cloned().collect();
         if missing.is_empty() {
             m.quit();

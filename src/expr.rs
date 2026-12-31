@@ -229,6 +229,8 @@ fn lex(s: &str, maxima: bool) -> Result<Vec<Token>, Trouble> {
                 // Maple and Maxima give a name its value with := or :
                 ':' if !maxima => { i += usize::from(next == Some('=')); T::Op('=') }
                 '≔' => T::Op('='),
+                // x$2 is Maple's, 100 $ is money
+                '$' if !maxima && next.is_none_or(|n| !n.is_ascii_digit()) && matches!(out.last().map(|t| &t.t), Some(T::Num(_) | T::Arrow)) => T::Id("USD".into()),
                 '|' | '$' | '\'' | '′' if !maxima => T::Op(if ch == '′' { '\'' } else { ch }),
                 '%' if !maxima && constant_of_maxima(&c[i..]) && (space || out.last().is_none_or(|t| matches!(t.t, T::Op(o) if !matches!(o, ')' | ']' | '!' | '%')) || t.t == T::Arrow)) => {
                     let n = c[i..].iter().take_while(|c| c.is_alphabetic()).count();
@@ -236,6 +238,7 @@ fn lex(s: &str, maxima: bool) -> Result<Vec<Token>, Trouble> {
                     T::Id(match c[start + 1] { 'p' if n == 2 => "π".into(), 'p' => "φ_g".into(), 'g' => "γ_E".into(), c => c.to_string() })
                 }
                 '→' => T::Arrow,
+                c if crate::money::sign(c).is_some() => T::Id(crate::money::sign(c).unwrap().into()),
                 '*' if next == Some('*') => { i += 1; T::Op('^') }
                 '=' if next == Some('=') => { i += 1; T::Op('=') }
                 '×' | '·' | '⋅' | '*' => T::Op('*'),
@@ -955,7 +958,7 @@ pub fn rational(s: &str) -> String {
     match e { 0 => digits.into(), e if e > 0 => format!("({digits}*10^{e})"), e => format!("({digits}/10^{})", -e) }
 }
 fn dimension(d: &units::Dim) -> String {
-    d.iter().zip(units::BASE).filter(|(p, _)| **p != 0).map(|(p, n)| format!("*u_{n}^({p}/12)")).collect()
+    d.iter().enumerate().filter(|(_, p)| **p != 0).map(|(i, p)| format!("*u_{}^({p}/12)", units::base(i))).collect()
 }
 
 impl Ex {

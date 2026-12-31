@@ -37,6 +37,9 @@ The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h ->
 - Angles are in radians: `sin 30°`.
 - A unit counts as one only behind a number: `5 V`, but `V` alone is a name. After `C = 100 nF` the text `3 C` means the
   variable, with a note; the long name `coulomb` is always the unit.
+- **Money**: `100 EUR -> RUR`. Rates of the day from [currency-api](https://github.com/fawazahmed0/exchange-api) (CC0, market rates, not those of a
+  central bank). They are asked for only when a sheet has two currencies, stay in memory while the program runs, and are never written to the
+  disk. The whole table is loaded, so no amount leaves the computer. Without a connection there is no conversion; it is tried again every 20 s.
 - 95 digits inside, 6 to 50 shown (menu View). Decimals go to Maxima as exact fractions.
 - Definite integrals of Maxima are compared with a numeric one; a difference is reported. `Numeric result` means that
   there is no usable closed form.
@@ -55,6 +58,7 @@ The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h ->
 | `src/num.rs`, `units.rs`, `eval.rs` | numbers (astro-float), units, the quick path without Maxima |
 | `src/expr.rs` | reading the input and Maxima's answers, writing text, LaTeX and Maxima |
 | `src/sheet.rs` | lines, names, what goes to Maxima, its answers kept for the next start |
+| `src/money.rs` | currencies and their rates of today |
 | `src/maxima.rs`, `prelude.mac` | the process: started when first needed, stopped after 2 idle minutes, when its result is no longer wanted, or after 20 s |
 | `src/catalog.rs`, `suggest.rs` | constants, symbols, forms; the reader of Maxima's manual (kept in `manual.txt`); completion |
 | `src/layout.rs`, `ink.rs`, `theme.rs` | formulas as boxes, their drawing, the colours: K-Space (dark) and Paper |

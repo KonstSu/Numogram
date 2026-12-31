@@ -60,7 +60,7 @@ pub fn eval(e: &Ex) -> Q {
             s => wrong(format!("{s} has no value")),
         },
         Ex::Unit(u) => {
-            let Some(x) = units::get(u) else { return wrong(format!("{u} is not a unit")) };
+            let Some(x) = units::get(u) else { return wrong(if crate::money::code(u).is_some() { "The source has no rate for this currency".into() } else { format!("{u} is not a unit") }) };
             let shown = (x.dim != NONE).then(|| Shown { label: Rc::new(e.clone()), factor: x.factor.clone(), offset: units::offset(u) });
             Ok(Quantity { v: x.factor, dim: x.dim, shown })
         }
@@ -107,13 +107,22 @@ pub fn eval(e: &Ex) -> Q {
                 return checked(Quantity { v: num::mul(&num::add(&a.v, &num::parse(o)), &u.v), ..u });
             }
             let (a, b) = (eval(a)?, eval(b)?);
-            let shown = if b.dim == NONE { a.shown } else if a.dim == NONE { b.shown } else { None };
-            checked(Quantity { v: num::mul(&a.v, &b.v), dim: std::array::from_fn(|i| a.dim[i] + b.dim[i]), shown: shown.filter(|s| s.offset.is_none()) })
+            let dim: Dim = std::array::from_fn(|i| a.dim[i] + b.dim[i]);
+            let shown = if b.dim == NONE { a.shown } else if a.dim == NONE { b.shown } else if dim == units::MONEY {
+                // 8 h of 20 USD/h are dollars
+                a.shown.iter().chain(&b.shown).find_map(|s| crate::money::unit_in(&s.label)).and_then(|u| eval(&u).ok()?.shown)
+            } else { None };
+            checked(Quantity { v: num::mul(&a.v, &b.v), dim, shown: shown.filter(|s| s.offset.is_none()) })
         }
         Ex::Div(a, b) => {
             let (a, b) = (eval(a)?, eval(b)?);
             if b.v.is_zero() { return wrong("Division by zero") }
-            let shown = if b.dim == NONE { a.shown } else { None };
+            let shown = match (a.shown, b.shown) {
+                (s, _) if b.dim == NONE => s,
+                // 20 EUR/h stays a wage by the hour
+                (Some(m), Some(t)) if a.dim == units::MONEY && b.dim[8] == 0 => Some(Shown { label: Rc::new(Ex::Div(m.label, t.label)), factor: num::div(&m.factor, &t.factor), offset: None }),
+                _ => None,
+            };
             checked(Quantity { v: num::div(&a.v, &b.v), dim: std::array::from_fn(|i| a.dim[i] - b.dim[i]), shown: shown.filter(|s| s.offset.is_none()) })
         }
         Ex::Pow(a, b) => {
@@ -137,7 +146,7 @@ pub fn eval(e: &Ex) -> Q {
 fn raise(a: Quantity, b: &Num) -> Q {
     if a.v.is_zero() && b.is_negative() { return wrong("Division by zero") }
     let mut dim = NONE;
-    for i in 0..8 {
+    for i in 0..9 {
         if a.dim[i] != 0 {
             let Some(d) = num::to_i64(&num::mul(&num::int(a.dim[i] as i64), b)) else { return wrong("This power of a unit is not possible") };
             dim[i] = d as i32;
@@ -251,7 +260,7 @@ fn function(name: &str, args: &[Ex]) -> Q {
 }
 fn raise_root(a: &Quantity, k: i64) -> Q {
     let mut dim = NONE;
-    for i in 0..8 {
+    for i in 0..9 {
         if a.dim[i] as i64 % k != 0 { return wrong("This root of a unit is not possible") }
         dim[i] = a.dim[i] / k as i32;
     }

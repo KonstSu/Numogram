@@ -126,6 +126,7 @@ pub const UNITS: &[(&str, &[&str])] = &[
     ("MASS, FORCE", &["kg", "g", "mg", "µg", "N", "kN", "lb", "oz"]),
     ("PRESSURE", &["Pa", "hPa", "kPa", "MPa", "bar", "mbar", "atm", "psi"]),
     ("TEMPERATURE", &["K", "°C", "°F"]),
+    ("MONEY", &["EUR", "USD", "RUB", "GBP", "CHF", "JPY", "CNY", "TRY", "GEL", "AMD", "KZT", "UAH", "RSD", "PLN", "CZK", "SEK", "NOK", "AED", "INR", "THB"]),
     ("OTHER", &["L", "mL", "mol", "cd", "°", "rad", "mrad", "ppm", "bit", "B", "kB", "MB", "GB"]),
 ];
 

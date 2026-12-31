@@ -43,6 +43,10 @@ sin 30°                 → 0.5
 
 A unit is one only behind a number: `5 V`. `V` alone is a name.
 
+**Money.** `100 EUR -> RUR`, `100 $ -> €`, `20 USD/h * 8 h -> GEL`, and `EUR -> RUB` for the rate itself. Currencies are units with
+the ISO codes of about 150 countries; RUR is read as RUB. The rates are those of today, with their date below the result, and need the
+internet: without it the line says so. A sheet with one currency needs no rates. Exchanged amounts are shown to the cent.
+
 ## The arrow: in which form?
 
 `->` never changes what an answer is, only how it looks: a unit, `hex` `bin` `oct`, or one of the forms below. Numbers are decimal,

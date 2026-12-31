@@ -239,7 +239,7 @@ fn compile(e: &Ex, x: &str, xdim: &Dim) -> C {
 }
 fn power_of(d: &Dim, k: f64) -> Result<Dim, String> {
     let mut out = NONE;
-    for i in 0..8 {
+    for i in 0..9 {
         let v = d[i] as f64 * k;
         if (v - v.round()).abs() > 1e-9 { return Err("This power of a unit is not possible".into()) }
         out[i] = v.round() as i32;
