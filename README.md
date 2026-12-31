@@ -44,6 +44,9 @@ The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h ->
   text; right click for the rest. Each of these changes only the text of the lines, ⌘Z takes it back. Where blocks were moved to stands at
   the end of the notebook file; ⌘Z does not undo a move, *Arrange by Itself* does. Solved in the app itself (Dormand–Prince, relative error 1e-7 a step). A system whose parts differ in speed
   by more than about 1:100000 is refused, not guessed.
+- **Sliders**: `Kp = 2` gets one when a line below uses the name. Dragging changes the number in the text and everything that follows from it;
+  ⌥ finer, ⇧ whole numbers, one ⌘Z takes the whole way back. `Kp = 2  # 0..10` sets the range, else it follows from the number and opens up at
+  its end. A diagram, or a plot far below, has the sliders of its numbers above it as well. While one moves, the y axis only grows.
 - **Money**: `100 EUR -> RUR`. Rates of the day from [currency-api](https://github.com/fawazahmed0/exchange-api) (CC0, market rates, not those of a
   central bank). They are asked for only when a sheet has two currencies, stay in memory while the program runs, and are never written to the
   disk. The whole table is loaded, so no amount leaves the computer. Without a connection there is no conversion; it is tried again every 20 s.
@@ -66,6 +69,7 @@ The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h ->
 | `src/expr.rs` | reading the input and Maxima's answers, writing text, LaTeX and Maxima |
 | `src/sheet.rs` | lines, names, what goes to Maxima, its answers kept for the next start |
 | `src/edit.rs`, `hand.rs` | changes of a diagram as changes of its text; the mouse on it |
+| `src/slide.rs`, `drag.rs` | sliders: the number in the text and its range; the mouse on them |
 | `src/diagram.rs`, `wires.rs` | signals over time: units, solver, blocks; their places and the ways of the wires |
 | `src/money.rs` | currencies and their rates of today |
 | `src/maxima.rs`, `prelude.mac` | the process: started when first needed, stopped after 2 idle minutes, when its result is no longer wanted, or after 20 s |

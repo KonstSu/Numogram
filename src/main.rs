@@ -5,6 +5,7 @@ mod catalog;
 mod chart;
 mod diagram;
 mod edit;
+mod slide;
 mod eval;
 mod expr;
 mod hotkey;

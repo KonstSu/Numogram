@@ -30,6 +30,8 @@ use std::{
     time::Instant,
 };
 
+#[path = "drag.rs"]
+mod drag;
 #[path = "hand.rs"]
 mod hand;
 use hand::Hand;
@@ -93,6 +95,10 @@ struct Shown {
     up: f64,
     down: f64,
     total: f64,
+    /// Where its slider begins
+    slide: Option<f64>,
+    /// Lines of numbers that get a slider above the plot here
+    knobs: Vec<usize>,
     /// When the answer of Maxima came: it appears out of noise.
     born: Option<Instant>,
 }
@@ -124,6 +130,7 @@ pub struct App {
     /// Height of the sheet with everything drawn below its last line
     least: Cell<f64>,
     hand: Hand,
+    sliders: drag::Sliders,
     /// The wire under the pointer: line, block it comes from
     over: Cell<Option<(usize, usize, NSPoint)>>,
     drag: Cell<Option<(usize, Part, NSPoint)>>,
@@ -187,7 +194,7 @@ define_class!(
         fn mouse_down(&self, e: &NSEvent) {
             let p = self.convertPoint_fromView(e.locationInWindow(), None);
             let Some(a) = app() else { return };
-            if a.click(p) || a.take(p, e.clickCount()) || a.grab(p, e.clickCount()) { return }
+            if a.click(p) || a.slide_take(p, grain(e)) || a.take(p, e.clickCount()) || a.grab(p, e.clickCount()) { return }
             let place = a.place_in_formula(p);
             let _: () = unsafe { msg_send![super(self), mouseDown: e] };
             // A plain click on a formula: the cursor goes to about the same part of the text.
@@ -196,24 +203,25 @@ define_class!(
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, e: &NSEvent) {
             let p = self.convertPoint_fromView(e.locationInWindow(), None);
-            if app().is_some_and(|a| a.pull(p) || a.drag_to(p)) { return }
+            if app().is_some_and(|a| a.slide_to(p, grain(e)) || a.pull(p) || a.drag_to(p)) { return }
             let _: () = unsafe { msg_send![super(self), mouseDragged: e] };
         }
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, e: &NSEvent) {
-            if app().is_some_and(|a| a.release() || a.drag.take().is_some()) { return }
+            if app().is_some_and(|a| a.slide_end() || a.release() || a.drag.take().is_some()) { return }
             let _: () = unsafe { msg_send![super(self), mouseUp: e] };
         }
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, e: &NSEvent) {
             let p = self.convertPoint_fromView(e.locationInWindow(), None);
+            if app().is_some_and(|a| a.slide_near(Some(p))) { return }
             if let Some(part) = app().and_then(|a| a.hovers(Some(p))) { return cursor_of(part).set() }
             if app().is_some_and(|a| a.near(Some(p))) { return }
             let _: () = unsafe { msg_send![super(self), mouseMoved: e] };
         }
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, e: &NSEvent) {
-            if let Some(a) = app() { let _ = a.hovers(None); a.near(None); }
+            if let Some(a) = app() { let _ = a.hovers(None); a.near(None); a.slide_near(None); }
             let _: () = unsafe { msg_send![super(self), mouseExited: e] };
         }
         #[unsafe(method(scrollWheel:))]
@@ -572,6 +580,10 @@ fn only(part: Part, old: plot::Window, new: plot::Window) -> plot::Window {
 fn cursor_of(part: Part) -> Retained<NSCursor> {
     match part { Part::Field => NSCursor::crosshairCursor(), Part::X => NSCursor::resizeLeftRightCursor(), Part::Y => NSCursor::resizeUpDownCursor() }
 }
+fn grain(e: &NSEvent) -> crate::slide::Grain {
+    let f = e.modifierFlags();
+    if f.contains(NSEventModifierFlags::Shift) { crate::slide::Grain::Whole } else if f.contains(NSEventModifierFlags::Option) { crate::slide::Grain::Fine } else { crate::slide::Grain::Usual }
+}
 fn validate(i: &NSMenuItem) -> bool {
     let Some(a) = app() else { return false };
     let on = |yes: bool| i.setState(if yes { NSControlStateValueOn } else { NSControlStateValueOff });
@@ -609,7 +621,8 @@ impl App {
         self.hand.let_go();
         self.refresh();
         time("results", t);
-        self.save_text();
+        // A slider saves when it is let go.
+        if self.sliding() { self.typing.set(false) } else { self.save_text() }
         self.show_name();
         if self.typing.replace(false) { self.suggest() } else { self.hide_list() }
         self.hint();
@@ -843,7 +856,7 @@ impl App {
                 _ => (None, plot),
             };
             let output = if row.view == View::Pending { before.and_then(|b| b.output) } else { None };
-            Shown { row, input: None, output, plot, diagram, scheme: None, small: vec![], beside: false, up: 0.0, down: 0.0, total: 0.0, born }
+            Shown { row, input: None, output, plot, diagram, scheme: None, small: vec![], slide: None, knobs: vec![], beside: false, up: 0.0, down: 0.0, total: 0.0, born }
         }).collect();
         *self.shown.borrow_mut() = new;
         self.arrange();
@@ -913,6 +926,10 @@ impl App {
                 };
                 if b.width > room { let k = (room / b.width).max(0.45); scaled(b, k) } else { b }
             };
+            let lines: Vec<&str> = text.split('\n').collect();
+            let can: Vec<bool> = crate::slide::useful(&text).into_iter().zip(shown.iter()).map(|(u, s)| u && drag::plain_number(&s.row)).collect();
+            let knobs: Vec<_> = (0..shown.len()).map(|i| self.knobs(&lines, &shown, &can, i)).collect();
+            for (s, k) in shown.iter_mut().zip(knobs) { s.knobs = k }
             for (row, (s, line)) in shown.iter_mut().zip(text.split('\n')).enumerate() {
                 let used = line.chars().count() as f64 * digit;
                 let wraps = (used / width).ceil().max(1.0);
@@ -956,6 +973,9 @@ impl App {
                 s.down = s.input.as_ref().map_or(0.0, |b| b.down).max(line_height * wraps - ascent) + pad;
                 let long = used.max(s.input.as_ref().map_or(0.0, |b| b.width) + remark(line).filter(|_| s.input.is_some()).map_or(0.0, |i| line[i..].chars().count() as f64 * size * 0.52 + size));
                 s.beside = s.output.as_ref().is_some_and(|b| long + size * 3.2 + b.width <= width && b.height() < size * 4.2);
+                let taken = s.output.as_ref().filter(|_| s.beside).map_or(0.0, |b| b.width + size * 2.7);
+                let start = width - taken - size * (drag::TRACK + 0.6);
+                s.slide = (can[row] && start > long + size * 1.5).then_some(GUTTER + start);
                 let mut under = 0.0;
                 match &s.output {
                     Some(b) if s.beside => {
@@ -987,6 +1007,7 @@ impl App {
         time("  dress", t);
         self.hits.borrow_mut().clear();
         self.plots.borrow_mut().clear();
+        self.forget_above();
         self.over.set(None);
         if self.hover.take().is_some() { self.hint() }
         v.setNeedsDisplay(true);
@@ -1241,6 +1262,7 @@ impl App {
                     write(line.trim_start().trim_start_matches('#').trim(), &NSFont::systemFontOfSize(size * 0.88), t.unit, GUTTER, base);
                 }
             }
+            if s.slide.is_some() { self.draw_own_slider(i, &t, size) }
             if let (Some(r), Some(b)) = (self.plate(s, base, width), &s.output) {
                 let (x, y) = (r.origin.x + size * 0.75, r.origin.y + size * 0.35 + b.up);
                 if s.beside && r.origin.x - end > size * 2.0 {
@@ -1277,7 +1299,7 @@ impl App {
                 }
             } else if let Some(p) = &s.plot {
                 let key = code(line);
-                let window = self.windows.borrow().get(key).copied().unwrap_or(p.window);
+                let window = self.windows.borrow().get(key).copied().unwrap_or_else(|| self.calm_window(i, p.window));
                 let w = width - GUTTER - RIGHT;
                 let mut from = base + s.down;
                 let faint = !matches!(s.row.view, View::Plot(_) | View::Diagram(..));
@@ -1290,8 +1312,9 @@ impl App {
                     from += place.size.height + size * (1.2 + hand::STRIP);
                 }
                 let outer = rect(GUTTER, from, w, chart::height(w, size));
-                let look = chart::Look { t: &t, fonts: &fonts, size, hover: self.hover.get(), faint };
+                let look = chart::Look { t: &t, fonts: &fonts, size, hover: self.hover.get(), faint, sliders: !s.knobs.is_empty() };
                 let place = chart::draw(i, key, p, window, outer, &look);
+                self.draw_knobs(i, &s.knobs, place.free, place.field, &t, &fonts, size);
                 let mut plots = self.plots.borrow_mut();
                 plots.retain(|o| o.line != i);
                 plots.push(place);
@@ -1905,6 +1928,20 @@ impl App {
                 println!("menu {:?}", m.itemArray().iter().map(|i| i.title().to_string()).collect::<Vec<_>>());
                 match w[2] { "tidy" => self.tidy(), "text" => self.menu_text(), "delete" => self.menu_delete(), n => self.menu_tool(n.parse().unwrap()) }
             }
+            // slide LINE from to [hold]: drags its slider, from 0 to 1; slidenear LINE: the pointer on it
+            "slide" => {
+                let w: Vec<&str> = rest.split(' ').collect();
+                let line = w[0].parse().unwrap();
+                let (a, b): (f64, f64) = (w[1].parse().unwrap(), w[2].parse().unwrap());
+                let send = |t, p: NSPoint| { let e = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(t, v.convertPoint_toView(p, None), NSEventModifierFlags::empty(), 0.0, self.window.get().unwrap().windowNumber(), None, 0, 1, 1.0).unwrap(); match t { NSEventType::LeftMouseDown => v.mouseDown(&e), NSEventType::LeftMouseUp => v.mouseUp(&e), _ => v.mouseDragged(&e) } };
+                let (p, q) = (self.slider_point(line, a), self.slider_point(line, b));
+                send(NSEventType::LeftMouseDown, p);
+                let t = Instant::now();
+                for k in 1..=20 { send(NSEventType::LeftMouseDragged, NSPoint::new(p.x + (q.x - p.x) * k as f64 / 20.0, p.y)) }
+                println!("slide {:.1} ms a step", t.elapsed().as_secs_f64() * 50.0);
+                if w.get(3) != Some(&"hold") { send(NSEventType::LeftMouseUp, q) }
+            }
+            "slidenear" => println!("near {}", self.slide_near(Some(self.slider_point(rest.parse().unwrap(), 0.5)))),
             "contents" => println!("{}", self.contents()),
             // Ends the event, as every click does: what can be undone is grouped by events
             "event" => if let Some(e) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(NSEventType::ApplicationDefined, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0, 0, None, 0, 0, 0) { NSApplication::sharedApplication(v.mtm()).postEvent_atStart(&e, false) },
@@ -2092,7 +2129,7 @@ pub fn run() {
         has_maxima: maxima::program().is_some(),
         folder, maxima, started,
         shown: RefCell::default(), styled: RefCell::default(), bases: RefCell::default(), dressed: RefCell::default(), before_first: Cell::new(0.0), edited: Cell::new(None),
-        plots: RefCell::default(), windows: RefCell::new(settings.windows.clone()), hover: Cell::new(None), least: Cell::new(0.0), hand: Hand::new(settings.places.clone()), over: Cell::new(None), drag: Cell::new(None), wheel: Cell::new(None), fetching: Cell::new(false), fetched: Cell::new(None), hotkey: RefCell::new(None),
+        plots: RefCell::default(), windows: RefCell::new(settings.windows.clone()), hover: Cell::new(None), least: Cell::new(0.0), hand: Hand::new(settings.places.clone()), sliders: Default::default(), over: Cell::new(None), drag: Cell::new(None), wheel: Cell::new(None), fetching: Cell::new(false), fetched: Cell::new(None), hotkey: RefCell::new(None),
         hits: RefCell::default(), copied: Cell::new(None), pulse: RefCell::default(), waiting: Cell::new(None), typing: Cell::new(false),
         window: OnceCell::new(), view: OnceCell::new(), scroll: OnceCell::new(), side: OnceCell::new(), status: OnceCell::new(), list: OnceCell::new(),
         drawn: Cell::new(false), delegate: delegate.clone(),

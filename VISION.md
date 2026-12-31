@@ -72,9 +72,9 @@ The numogram has places for the parts (a proposal for names, not a structure to 
 ## Order of work
 
 1. **Sheet and language** (now): syntax, constants, matrices, the look.
-2. **Plots** (there: curves with units, zoom, live while a value above changes; no core needed). Next: points, implicit curves, sliders for values.
+2. **Plots** (there: curves with units, zoom, live while a value above changes; no core needed). Sliders for values. Next: points, implicit curves.
 3. **Julia as a core**: `dsolve` with numbers where Maxima has no closed form; large matrices.
-4. **Diagrams**: blocks and wires as a view of a system of equations of the sheet. The text stays the truth, the diagram shows it. There: written as text, solved in Rust so that nothing has to be waited for. Drawn with the mouse as well, each change one of the text. Next: sliders, then Julia for stiff and large systems.
+4. **Diagrams**: blocks and wires as a view of a system of equations of the sheet. The text stays the truth, the diagram shows it. There: written as text, solved in Rust so that nothing has to be waited for. Drawn with the mouse as well, each change one of the text. Sliders change a number while the response is drawn anew. Next: Julia for stiff and large systems.
 
 Every step ends with something that is useful by itself.
 

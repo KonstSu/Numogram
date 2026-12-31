@@ -138,6 +138,9 @@ Pinch or ⌘ scroll zooms around the pointer (with ⌥ only x), dragging moves, 
 axis the wheel, two fingers, a pinch or dragging change that axis alone. The curve is computed anew for every
 view, so it stays sharp. A right click writes the view into the line or copies the picture.
 
+A number that a line below uses can be dragged: `a = 2` has a slider at its right end. Its range is chosen, or written as a remark in the
+unit of the line: `R = 4.7 kΩ  # 1..10`.
+
 ## Diagrams
 
 ```

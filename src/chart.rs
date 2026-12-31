@@ -23,6 +23,8 @@ pub struct Place {
     /// All of it, and the field of the curves.
     pub outer: NSRect,
     pub field: NSRect,
+    /// Where the names of the curves end
+    pub free: f64,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Part {
@@ -67,6 +69,8 @@ pub struct Look<'a> {
     pub hover: Option<NSPoint>,
     /// An older plot that waits for its successor.
     pub faint: bool,
+    /// Room for sliders in the line of the names
+    pub sliders: bool,
 }
 pub fn draw(line: usize, code: &str, plot: &Rc<Plot>, window: Window, outer: NSRect, k: &Look) -> Place {
     let (t, size) = (k.t, k.size);
@@ -79,14 +83,14 @@ pub fn draw(line: usize, code: &str, plot: &Rc<Plot>, window: Window, outer: NSR
 
     // Height first: the labels of y decide how much room is left for x.
     let nothing = uy.name.is_empty() && (-3..6).contains(&((y0.abs().max(y1.abs()) / uy.factor).log10().floor() as i32));
-    let head = size * if !names.is_empty() { 2.0 } else if nothing { 0.5 } else { 1.6 };
+    let head = size * if !names.is_empty() || k.sliders { 2.0 } else if nothing { 0.5 } else { 1.6 };
     let foot = size * 1.5;
     let h = outer.size.height - head - foot;
     let ys = plot::ticks(y0 / uy.factor, y1 / uy.factor, h, 0.0, false);
     let left = ys.at.iter().map(|a| a.1.chars().count()).max().unwrap_or(0) as f64 * letter + 10.0;
     let field = rect(outer.origin.x + left, outer.origin.y + head, (outer.size.width - left - 6.0).max(40.0), h);
     let (fx, fy, w) = (field.origin.x, field.origin.y, field.size.width);
-    let place = Place { line, code: code.into(), plot: plot.clone(), window, outer, field };
+    let mut place = Place { line, code: code.into(), plot: plot.clone(), window, outer, field, free: fx };
 
     let label = |power: &str, unit: &str| [power.trim_start_matches('·'), unit].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
     // The name of x stands at the end of its axis; labels keep away from it.
@@ -130,6 +134,7 @@ pub fn draw(line: usize, code: &str, plot: &Rc<Plot>, window: Window, outer: NSR
         formula(b, k.fonts, t, Paint::Input, x + size * 1.45, top);
         x += size * 3.0 + b.width;
     }
+    place.free = x;
 
     NSGraphicsContext::saveGraphicsState_class();
     NSBezierPath::clipRect(field);
@@ -206,7 +211,7 @@ define_class!(
             let p = self.ivars();
             fill(self.bounds(), Rgb(0xFFFFFF, 1.0), 0.0);
             let t = Theme { panel: Rgb(0xFFFFFF, 1.0), ..crate::theme::PAPER };
-            let look = Look { t: &t, fonts: &Fonts::new(p.size), size: p.size, hover: None, faint: false };
+            let look = Look { t: &t, fonts: &Fonts::new(p.size), size: p.size, hover: None, faint: false, sliders: false };
             let b = self.bounds();
             let mut top = 2.0;
             if let Some(d) = &p.diagram {
