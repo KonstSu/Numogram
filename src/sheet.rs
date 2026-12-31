@@ -323,6 +323,10 @@ impl Sheet {
                         let u = p.unit(0, &p.window);
                         rows[last].notes.push(format!("Runs off to infinity at {} = {}", d.time, format!("{} {}", plot::readable(t / u.factor, (d.span.1 - d.span.0) / u.factor / 1000.0), u.name).trim_end()));
                     }
+                    for (t, x) in d.rests() {
+                        let u = p.unit(0, &p.window);
+                        rows[last].notes.push(format!("{x} rests from {} = {}: its events would follow without end", d.time, format!("{} {}", plot::readable(t / u.factor, (d.span.1 - d.span.0) / u.factor / 1000.0), u.name).trim_end()));
+                    }
                     rows[last].view = View::Diagram(d, p);
                 }
                 Err((at, View::Error(s, soft))) => rows[at].view = View::Error(diagram::plainly(&s), soft),
@@ -362,11 +366,15 @@ impl Sheet {
         let asked = diagram::Asked { from: bound_of(&from)?, to: bound_of(&to)?, time };
 
         // Names first: a line may use what stands below it.
-        let mut split = vec![];
+        let (mut split, mut whens) = (vec![], vec![]);
         let mut first = None;
         for (i, l) in body.iter().enumerate() {
             let c = code(l);
             if c.is_empty() { continue }
+            if diagram::is_when(c) {
+                match diagram::when(c) { Ok(w) => whens.push((i + 1, w)), Err(e) => { first.get_or_insert((i + 1, View::Error(e, true))); } }
+                continue;
+            }
             match diagram::split(c) {
                 Ok((left, right)) => split.push((i + 1, left, right)),
                 Err(e) => { first.get_or_insert((i + 1, View::Error(e, true))); }
@@ -410,12 +418,32 @@ impl Sheet {
                 Err(e) => { first.get_or_insert(e); }
             }
         }
+        let mut events = vec![];
+        for (at, w) in whens {
+            let read = |s: &String| match expr::parse(s, &names) {
+                Ok(expr::Parsed { what: Statement::Expr(e), unclosed: false, .. }) => Ok(e),
+                Ok(_) => Err((at, View::Error("This is not finished".into(), true))),
+                Err(t) => Err(trouble(at, t)),
+            };
+            let all: Result<Vec<Ex>, _> = [&w.left, &w.right].into_iter().chain(w.sets.iter().map(|s| &s.1)).map(read).collect();
+            match all {
+                Ok(all) => {
+                    rows[at].typed = Some(diagram::typed_when(&w, &all, &asked.time));
+                    match all.iter().map(|e| self.resolve(e, env, &bound, &mut vec![])).collect::<Result<Vec<_>, _>>() {
+                        Ok(parts) => events.push(diagram::Event { at, sign: w.sign, parts, targets: w.sets.into_iter().map(|s| s.0).collect() }),
+                        Err(s) => { first.get_or_insert((at, stopped(s))); }
+                    }
+                }
+                Err(e) => { first.get_or_insert(e); }
+            }
+        }
         if let Some(e) = first { return Err(e) }
-        let key = format!("{}{:?}{:?}{}", asked.time, asked.from, asked.to, lines.iter().map(|l| format!("{:?}{:?}{:?}\n", l.left, l.typed, l.right)).collect::<String>());
+        let whens: String = events.iter().map(|e| format!("{}{}{:?}{:?};", e.at, e.sign, e.parts, e.targets)).collect();
+        let key = format!("{}{:?}{:?}{whens}{}", asked.time, asked.from, asked.to, lines.iter().map(|l| format!("{:?}{:?}{:?}\n", l.left, l.typed, l.right)).collect::<String>());
         let known = self.solved.borrow().get(&key).cloned();
         let d = match known {
             Some(d) => d,
-            None => Rc::new(diagram::make(&asked, &lines, read, &|t| self.courses.get(t).cloned()).map_err(|h| match h {
+            None => Rc::new(diagram::make(&asked, &lines, &events, read, &|t| self.courses.get(t).cloned()).map_err(|h| match h {
                 diagram::Halt::Wrong(at, s) => fault(at, s),
                 diagram::Halt::Julia(at, task) => (at, self.for_julia(task)),
             })?),

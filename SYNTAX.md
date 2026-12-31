@@ -160,11 +160,23 @@ as blocks and wires, and their course is drawn. Everything of the sheet can be u
 - `x'' = -4 x` with `x(0) = 1` and `x'(0) = 0`: a signal given by its rate. Without a line for it, the beginning is 0.
 - `step(t - 2)` is 0 and from t = 2 on 1.
 - `diagram((y, u), t = 0..20)` draws only these signals. Else it is the last one, with those that have the same unit.
+- `when h < 0: h' = -0.8 h', n = n + 1` is an event: at the moment when the condition becomes true, signals given by their rate jump. `<` and
+  `>` wait for that direction, `=` for both. All new values are worked out from the old ones. A counter is a signal with `n' = 0`.
 - Behind a number `s` are seconds, `step(t - 2 s)`; in the fraction of a `tf` it is always the s of the transfer function.
 - With units, time needs one too: `t = 0..20 s`; then `int` of volts gives volts times seconds.
 - A loop needs something with a memory, an `int` or a `tf`: `y = 1 - y` alone is no signal.
 - `0 + 0`, `2*0` or `int(0)`: the 0 waits for a wire.
 - Behind a / everything up to the next sign with spaces belongs below, as in the whole language: write `-g sin θ / l` or `8/3*z`.
+
+A ball that bounces, and how often it did:
+
+```
+diagram(h, t = 0..5 s)
+  h'' = -9.81 m/s^2
+  h(0) = 1 m
+  n' = 0 Hz
+  when h < 0: h' = -0.8 h', n = n + 1
+```
 
 ## Read as well
 

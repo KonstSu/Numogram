@@ -1206,6 +1206,7 @@ impl Ex {
                 let a: Vec<String> = l.iter().map(Ex::latex).collect();
                 match (&**n, a.len()) {
                     ("define", 2) => format!("{} := {}", a[0], a[1]),
+                    ("when", 4..) => format!("\\text{{when }}{} {} {}\\colon\\; {}", a[0], a[1], a[2], a[3..].join(",\\; ")),
                     ("sqrt", 1) => format!("\\sqrt{{{}}}", a[0]),
                     ("cbrt", 1) => format!("\\sqrt[3]{{{}}}", a[0]),
                     ("root", 2) => format!("\\sqrt[{}]{{{}}}", a[0], a[1]),

@@ -17,6 +17,7 @@ use std::{
 pub const OWN: [&str; 3] = ["accum", "tf", "step"];
 const PRIME: &str = "_prime";
 const MOST_STEPS: usize = 60_000;
+const MOST_EVENTS: usize = 10_000;
 
 /// One line of the body.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +46,49 @@ pub fn split(code: &str) -> Result<(Left, String), String> {
         _ => return Err(form()),
     };
     Ok((what, readable(right)))
+}
+/// `when h < 0: h' = -0.8 h', n = n + 1` taken apart, its formulas in a form that the parser reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct When {
+    pub left: String,
+    pub sign: char,
+    pub right: String,
+    /// What gets a new value
+    pub sets: Vec<(Left, String)>,
+}
+pub fn is_when(code: &str) -> bool {
+    code.trim_start().strip_prefix("when").is_some_and(|r| r.is_empty() || r.starts_with([' ', '(']))
+}
+pub fn when(code: &str) -> Result<When, String> {
+    let form = || "Write when h < 0: h' = -0.8 h'".to_string();
+    let (test, sets) = code.trim_start()[4..].split_once(':').ok_or_else(form)?;
+    let at = test.find(['<', '>', '=', '≤', '≥']).ok_or_else(form)?;
+    let c = test[at..].chars().next().unwrap();
+    let (left, right) = (test[..at].trim(), test[at + c.len_utf8()..].trim_start_matches('=').trim());
+    let sign = match c { '≤' => '<', '≥' => '>', c => c };
+    // Commas between the sets; not those in brackets, nor a decimal one
+    let s: Vec<char> = sets.chars().collect();
+    let (mut parts, mut deep) = (vec![String::new()], 0);
+    for (i, c) in s.iter().enumerate() {
+        match c { '(' | '[' => deep += 1, ')' | ']' => deep -= 1, _ => {} }
+        let decimal = i > 0 && s[i - 1].is_ascii_digit() && s.get(i + 1).is_some_and(char::is_ascii_digit);
+        if *c == ',' && deep == 0 && !decimal { parts.push(String::new()) } else { parts.last_mut().unwrap().push(*c) }
+    }
+    let sets = parts.iter().map(|p| split(p).map_err(|_| form())).collect::<Result<Vec<_>, _>>()?;
+    if left.is_empty() || right.is_empty() || sets.iter().any(|s| s.1.trim().is_empty() || matches!(s.0, Left::Start(..))) { return Err(form()) }
+    Ok(When { left: readable(left), sign, right: readable(right), sets })
+}
+/// Its formulas once they were read; they come in the order of `When`: left, right, then each new value.
+pub struct Event {
+    pub at: usize,
+    pub sign: char,
+    pub parts: Vec<Ex>,
+    pub targets: Vec<Left>,
+}
+pub fn typed_when(w: &When, parts: &[Ex], time: &str) -> Ex {
+    let mut a = vec![pretty(&parts[0], time), sym(w.sign.to_string()), pretty(&parts[1], time)];
+    a.extend(w.sets.iter().zip(&parts[2..]).map(|((l, _), e)| typed(l, e, time)));
+    call("when", a)
 }
 /// int(e) is an integral over time here, and x' a signal.
 pub fn readable(s: &str) -> String {
@@ -159,6 +203,18 @@ struct Model {
     states: Vec<(usize, Node)>,
     start: Vec<f64>,
     algebra: Vec<(usize, Node)>,
+    jumps: Vec<Jump>,
+}
+/// An event: when `test` falls below 0, or for `both` passes it either way, states get new values.
+#[derive(Debug)]
+struct Jump {
+    test: Node,
+    both: bool,
+    sets: Vec<(usize, Node)>,
+    /// States that rest when the event comes again and again without end, as a ball at last; whether they become 0
+    rest: Vec<(usize, bool)>,
+    /// The signal that rests
+    name: String,
 }
 impl Model {
     fn fill(&self, t: f64, x: &[f64], v: &mut [f64]) {
@@ -184,6 +240,8 @@ struct Run {
     /// States and their rates, one step after the other.
     x: Vec<f64>,
     f: Vec<f64>,
+    /// From when on something rests, and by which event
+    rests: Vec<(f64, usize)>,
 }
 /// What is worked out with a memory of its own.
 enum Part {
@@ -191,10 +249,23 @@ enum Part {
     Transfer { num: Vec<f64>, den: Vec<f64>, gain: Dim, input: Ex },
 }
 /// Takes integrals and transfer functions out of a formula; a name `#k` stays in their place.
-/// `2 s` are seconds, except where s belongs to a transfer function.
+/// `2 s` and `9.81 m/s^2` have seconds in them, except where s belongs to a transfer function.
 fn seconds(e: &Ex) -> Ex {
+    fn unit(e: &Ex) -> Option<Ex> {
+        Some(match e {
+            Ex::Sym(s) if &**s == "s" => Ex::Unit("s".into()),
+            Ex::Unit(_) => e.clone(),
+            Ex::Pow(a, k) => Ex::Pow(unit(a)?.into(), k.clone()),
+            Ex::Mul(a, b) => Ex::Mul(unit(a)?.into(), unit(b)?.into()),
+            Ex::Div(a, b) => Ex::Div(unit(a)?.into(), unit(b)?.into()),
+            _ => return None,
+        })
+    }
+    let quantity = |e: &Ex| if let Ex::Neg(e) = e { &**e } else { e }.literal().is_some();
     match e {
-        Ex::Mul(a, b) if matches!((&**a, &**b), (Ex::Num(_), Ex::Sym(s)) if &**s == "s") => Ex::Mul(a.clone(), Rc::new(Ex::Unit("s".into()))),
+        Ex::Mul(a, b) | Ex::Div(a, b) if let (a, Some(u)) = (seconds(a), unit(b)) && (quantity(&a) || matches!((&a, e), (Ex::Num(_), Ex::Mul(..)))) => {
+            if matches!(e, Ex::Mul(..)) { Ex::Mul(a.into(), u.into()) } else { Ex::Div(a.into(), u.into()) }
+        }
         Ex::Call(f, a) if &**f == "tf" && a.len() == 2 => call("tf", vec![a[0].clone(), seconds(&a[1])]),
         e => e.map(&mut seconds),
     }
@@ -303,7 +374,7 @@ pub enum Halt {
 impl std::convert::From<(usize, String)> for Halt {
     fn from(e: (usize, String)) -> Halt { Halt::Wrong(e.0, e.1) }
 }
-pub fn make(asked: &Asked, lines: &[Line], read: Reader, julia: &dyn Fn(&Task) -> Option<Reply>) -> Result<Diagram, Halt> {
+pub fn make(asked: &Asked, lines: &[Line], events: &[Event], read: Reader, julia: &dyn Fn(&Task) -> Option<Reply>) -> Result<Diagram, Halt> {
     let last = lines.last().map_or(0, |l| l.at);
     let (t0, t1) = (float(&asked.from.v), float(&asked.to.v));
     eval::same(&asked.from, &asked.to, "join").map_err(|e| (last, plot::said(e)))?;
@@ -340,6 +411,11 @@ pub fn make(asked: &Asked, lines: &[Line], read: Reader, julia: &dyn Fn(&Task) -
                 for i in 0..*k { grows.push((rate(x, i), l.at, if i + 1 == *k { e.clone() } else { sym(rate(x, i + 1)) })) }
             }
         }
+    }
+    let mut tests: Vec<(usize, Vec<Ex>)> = vec![];
+    for e in events {
+        let all = e.parts.iter().map(|p| take_out(&if own_s { p.clone() } else { seconds(p) }, e.at, &mut parts)).collect::<Result<_, _>>().map_err(|m| (e.at, m))?;
+        tests.push((e.at, all));
     }
     for (i, (at, p)) in parts.iter().enumerate() {
         if let Part::Integral { input, start } = p {
@@ -446,12 +522,36 @@ pub fn make(asked: &Asked, lines: &[Line], read: Reader, julia: &dyn Fn(&Task) -
         let (x, _, node, _) = open.remove(i);
         model.algebra.push((place(&x), node));
     }
+    for (e, (at, parts)) in events.iter().zip(&tests) {
+        let at = *at;
+        let node = |e: &Ex| plot::compile(e, &vars).map_err(|e| (at, e));
+        let ((a, da), (b, db)) = (node(&parts[0])?, node(&parts[1])?);
+        let (a, b) = if da == NONE && a.zero() { (a, b) } else { (a, fits(at, b, db, da)?) };
+        let test = if e.sign == '>' { g(|a, b| a - b, "-", b, a) } else { g(|a, b| a - b, "-", a, b) };
+        let state = |x: &str| grows.iter().position(|s| s.0 == x);
+        // A signal and all its rates rest together.
+        let family = |x: &str| -> Vec<usize> { let base = x.split(PRIME).next().unwrap(); grows.iter().enumerate().filter(|(_, s)| s.0.split(PRIME).next() == Some(base)).map(|s| s.0).collect() };
+        let mut sets = vec![];
+        let mut rest = BTreeSet::new();
+        for (l, new) in e.targets.iter().zip(&parts[2..]) {
+            let x = match l { Left::Signal(x) => x.clone(), Left::Rate(x, k) | Left::Start(x, k) => rate(x, *k) };
+            let i = state(&x).ok_or_else(|| (at, format!("Only a signal given by its rate can jump: {x}{PRIME}1 = …, 0 if it is constant between the events")))?;
+            let (n, d) = node(new)?;
+            sets.push((i, fits(at, n, d, known[&x].unwrap())?));
+            rest.extend(family(&x));
+        }
+        for x in used(&parts[0]).iter().chain(&used(&parts[1])) { rest.extend(family(x)); }
+        let rest: Vec<(usize, bool)> = rest.into_iter().map(|i| (i, grows[i].0.contains(PRIME))).collect();
+        let name = rest.iter().find(|r| !r.1 && !grows[r.0].0.starts_with('#')).map_or(String::new(), |r| grows[r.0].0.clone());
+        model.jumps.push(Jump { test, both: e.sign == '=', sets, rest, name });
+    }
     let (run, by_julia) = match solve(&model, t0, t1).map_err(|e| (last, e))? {
         Some(r) => (r, false),
+        None if !model.jumps.is_empty() => return Err((last, "Parts of this system are far faster than others: Julia solves such, but not yet with events".into()).into()),
         None => {
             let task = model.task(t0, t1);
             match julia(&task) {
-                Some(r) => { let c = r.map_err(|e| (last, e))?; (Run { t: c.t, x: c.x, f: c.f }, true) }
+                Some(r) => { let c = r.map_err(|e| (last, e))?; (Run { t: c.t, x: c.x, f: c.f, rests: vec![] }, true) }
                 None => return Err(Halt::Julia(last, task)),
             }
         }
@@ -461,6 +561,148 @@ pub fn make(asked: &Asked, lines: &[Line], read: Reader, julia: &dyn Fn(&Task) -
     Ok(Diagram { time: asked.time.clone(), tdim, tshown: asked.to.shown.clone(), span: (t0, t1), signals, blocks, read, values: RefCell::new(vec![0.0; model.count]), model, run, by_julia })
 }
 
+/// Between two points of a run: a cubic with their values and rates.
+fn between(a: f64, da: f64, b: f64, db: f64, h: f64, p: f64) -> f64 {
+    let q = 1.0 - p;
+    a * (1.0 + 2.0 * p) * q * q + da * h * p * q * q + b * p * p * (3.0 - 2.0 * p) + db * h * p * p * (p - 1.0)
+}
+struct Step<'a> { t: f64, h: f64, x: &'a [f64], f: &'a [f64], y: &'a [f64], g: &'a [f64] }
+impl Step<'_> {
+    fn at(&self, p: f64) -> Vec<f64> {
+        (0..self.x.len()).map(|i| between(self.x[i], self.f[i], self.y[i], self.g[i], self.h, p)).collect()
+    }
+}
+/// What is known about an event on the way.
+struct Watch {
+    /// The side its test is on: below 0 or not
+    below: bool,
+    /// Its new values sent it back where it came from, and it has not arrived there yet.
+    turned: bool,
+    last: f64,
+    gap: f64,
+    off: bool,
+}
+/// An event that was found: its time, the state just before it if it differs, and the one after.
+struct Found {
+    t: f64,
+    before: Option<Vec<f64>>,
+    after: Vec<f64>,
+}
+struct Events<'a> {
+    m: &'a Model,
+    span: f64,
+    watch: Vec<Watch>,
+    resting: Vec<bool>,
+    /// From when on something rests, and by which event
+    rests: Vec<(f64, usize)>,
+    count: usize,
+    /// After an event the next may follow soon: steps begin small.
+    soon: f64,
+}
+impl<'a> Events<'a> {
+    fn new(m: &'a Model, t0: f64, span: f64, v: &[f64]) -> Events<'a> {
+        let watch = m.jumps.iter().map(|j| Watch { below: j.test.at(v) < 0.0, turned: false, last: t0, gap: f64::INFINITY, off: false }).collect();
+        Events { m, span, watch, resting: vec![false; m.states.len()], rests: vec![], count: 0, soon: f64::INFINITY }
+    }
+    fn hold(&self, rates: &mut [f64]) {
+        for (r, f) in self.resting.iter().zip(rates) { if *r { *f = 0.0 } }
+    }
+    fn test(&self, j: usize, t: f64, x: &[f64], v: &mut [f64]) -> f64 {
+        self.m.fill(t, x, v);
+        self.m.jumps[j].test.at(v)
+    }
+    /// Change of a test in a short time d.
+    fn slope(&self, j: usize, t: f64, x: &[f64], d: f64, v: &mut [f64]) -> f64 {
+        let mut f = vec![0.0; x.len()];
+        self.m.rates(t, x, v, &mut f);
+        self.hold(&mut f);
+        let here = self.m.jumps[j].test.at(v);
+        let next: Vec<f64> = x.iter().zip(&f).map(|(x, f)| x + f * d).collect();
+        self.test(j, t + d, &next, v) - here
+    }
+    fn rest(&mut self, j: usize, t: f64, x: &mut [f64]) {
+        for (i, zero) in &self.m.jumps[j].rest {
+            self.resting[*i] = true;
+            if *zero { x[*i] = 0.0 }
+        }
+        (self.watch[j].off, self.watch[j].turned) = (true, false);
+        self.rests.push((t, j));
+    }
+    /// Looks for an event in an accepted step.
+    fn look(&mut self, s: &Step, v: &mut [f64]) -> Result<Option<Found>, String> {
+        let mut from = 0.0;
+        let mut found: Option<f64> = None;
+        for p in [0.25, 0.5, 0.75, 1.0] {
+            let x = s.at(p);
+            for j in 0..self.watch.len() {
+                if self.watch[j].off { continue }
+                let g = self.test(j, s.t + p * s.h, &x, v);
+                if g.is_nan() { continue }
+                let (below, was) = (g < 0.0, self.watch[j].below);
+                if self.watch[j].turned { if below == was { self.watch[j].turned = false } continue }
+                if below == was { continue }
+                if !below && !self.m.jumps[j].both { self.watch[j].below = below; continue }
+                let (mut a, mut b) = (from, p);
+                for _ in 0..60 {
+                    let c = (a + b) / 2.0;
+                    if c <= a || c >= b { break }
+                    if (self.test(j, s.t + c * s.h, &s.at(c), v) < 0.0) == was { a = c } else { b = c }
+                }
+                found = Some(found.map_or(b, |f| f.min(b)));
+            }
+            if found.is_some() { break }
+            from = p;
+        }
+        let Some(p) = found else {
+            self.soon *= 2.0;
+            // Sent back, but it never got there: too weak to leave. It lies still.
+            let Some(j) = (0..self.watch.len()).find(|j| self.watch[*j].turned) else { return Ok(None) };
+            let mut after = s.x.to_vec();
+            self.rest(j, s.t, &mut after);
+            return Ok(Some(Found { t: s.t, before: None, after }));
+        };
+        self.count += 1;
+        if self.count > MOST_EVENTS { return Err(format!("More than {MOST_EVENTS} events")) }
+        let t = s.t + p * s.h;
+        let before = s.at(p);
+        let mut x = before.clone();
+        let mut done = vec![false; self.watch.len()];
+        self.soon = f64::INFINITY;
+        let d = s.h * 1e-3;
+        // The new values of one event can set off another.
+        loop {
+            let now: Vec<usize> = (0..self.watch.len()).filter(|j| {
+                let w = &self.watch[*j];
+                if done[*j] || w.off || w.turned { return false }
+                let below = self.test(*j, t, &x, v) < 0.0;
+                below != w.below && (below || self.m.jumps[*j].both)
+            }).collect();
+            if now.is_empty() { break }
+            let slopes: Vec<f64> = now.iter().map(|j| self.slope(*j, t, &x, d, v)).collect();
+            self.m.fill(t, &x, v);
+            let new: Vec<(usize, f64)> = now.iter().flat_map(|j| self.m.jumps[*j].sets.iter().map(|(i, n)| (*i, n.at(v)))).collect();
+            if new.iter().any(|n| !n.1.is_finite()) { return Err("An event gives a signal no value".into()) }
+            for (i, value) in new { if !self.resting[i] { x[i] = value } }
+            for (j, slope) in now.into_iter().zip(slopes) {
+                done[j] = true;
+                let back = self.slope(j, t, &x, d, v) * slope <= 0.0;
+                let below = self.test(j, t, &x, v) < 0.0;
+                let gap = t - self.watch[j].last;
+                let w = &mut self.watch[j];
+                w.turned = back && below != w.below;
+                if !back { w.below = below }
+                let endless = gap < 1e-6 * self.span && w.gap < 1e-4 * self.span;
+                (w.last, w.gap) = (t, gap);
+                self.soon = self.soon.min((gap / 32.0).max(1e-12 * self.span));
+                if endless { self.rest(j, t, &mut x) }
+            }
+        }
+        for j in 0..self.watch.len() {
+            if !done[j] && !self.watch[j].turned { self.watch[j].below = self.test(j, t, &x, v) < 0.0 }
+        }
+        Ok(Some(Found { t, before: Some(before), after: x }))
+    }
+}
 /// Dormand and Prince, 5th order with the 4th as a check of every step. Nothing if the system is stiff.
 fn solve(m: &Model, t0: f64, t1: f64) -> Result<Option<Run>, String> {
     const C: [f64; 7] = [0.0, 0.2, 0.3, 0.8, 8.0 / 9.0, 1.0, 1.0];
@@ -477,7 +719,7 @@ fn solve(m: &Model, t0: f64, t1: f64) -> Result<Option<Run>, String> {
     let mut x = m.start.clone();
     let mut f = vec![vec![0.0; k]; 7];
     m.rates(t0, &x, &mut v, &mut f[0]);
-    let mut run = Run { t: vec![t0], x: x.clone(), f: f[0].clone() };
+    let mut run = Run { t: vec![t0], x: x.clone(), f: f[0].clone(), rests: vec![] };
     if k == 0 { run.t.push(t1); return Ok(Some(run)) }
     if f[0].iter().any(|f| !f.is_finite()) { return Err("A rate has no value at the beginning".into()) }
     let span = t1 - t0;
@@ -485,16 +727,18 @@ fn solve(m: &Model, t0: f64, t1: f64) -> Result<Option<Run>, String> {
     let mut size: Vec<f64> = x.iter().map(|x| x.abs()).collect();
     let mut y = vec![0.0; k];
     let (mut steps, mut held) = (0, 0);
+    let mut events = Events::new(m, t0, span, &v);
     while t < t1 {
         steps += 1;
         if steps > MOST_STEPS { return Ok(None) }
         // The last step must not leave a splinter.
-        h = h.min(span / 300.0);
+        h = h.min(span / 300.0).min(events.soon);
         if t + 1.01 * h >= t1 { h = t1 - t }
         for s in 1..7 {
             for i in 0..k { y[i] = x[i] + h * A[s].iter().zip(&f).map(|(a, f)| a * f[i]).sum::<f64>() }
             let (_, now) = f.split_at_mut(s);
             m.rates(t + C[s] * h, &y, &mut v, &mut now[0]);
+            events.hold(&mut now[0]);
         }
         // y is the new state now, f[6] its rate.
         let miss = (0..k).map(|i| {
@@ -513,6 +757,21 @@ fn solve(m: &Model, t0: f64, t1: f64) -> Result<Option<Run>, String> {
             });
             held = if b > 0.0 && h * (a / b).sqrt() > 3.25 { held + 1 } else if held > 0 && steps % 6 == 0 { held - 1 } else { held };
             if held > 40 && (t1 - t) / h > 8000.0 { return Ok(None) }
+            if !m.jumps.is_empty() && let Some(e) = events.look(&Step { t, h, x: &x, f: &f[0], y: &y, g: &f[6] }, &mut v)? {
+                t = e.t;
+                for s in e.before.into_iter().chain([e.after]) {
+                    x = s;
+                    m.rates(t, &x, &mut v, &mut f[0]);
+                    events.hold(&mut f[0]);
+                    run.t.push(t);
+                    run.x.extend(&x);
+                    run.f.extend(&f[0]);
+                }
+                for i in 0..k { size[i] = size[i].max(x[i].abs()) }
+                run.rests = events.rests.clone();
+                held = 0;
+                continue;
+            }
             t = if h == t1 - t { t1 } else { t + h };
             std::mem::swap(&mut x, &mut y);
             f.swap(0, 6);
@@ -531,6 +790,10 @@ fn solve(m: &Model, t0: f64, t1: f64) -> Result<Option<Run>, String> {
     Ok(Some(run))
 }
 impl Diagram {
+    /// Signals that lie still after endless events, and from when on
+    pub fn rests(&self) -> Vec<(f64, String)> {
+        self.run.rests.iter().map(|(t, j)| (*t, self.model.jumps[*j].name.clone())).collect()
+    }
     /// The end of what could be worked out, if that is before the end asked for.
     pub fn stops(&self) -> Option<f64> {
         self.run.t.last().copied().filter(|t| *t < self.span.1)
@@ -545,10 +808,10 @@ impl Diagram {
         let mut x = vec![0.0; k];
         if k > 0 && r.t.len() > 1 {
             let h = r.t[i + 1] - r.t[i];
-            let p = (t - r.t[i]) / h;
+            let p = if h > 0.0 { (t - r.t[i]) / h } else { 1.0 };
             let (a, b) = (i * k, (i + 1) * k);
             for j in 0..k {
-                x[j] = r.x[a + j] * (1.0 + 2.0 * p) * (1.0 - p).powi(2) + r.f[a + j] * h * p * (1.0 - p).powi(2) + r.x[b + j] * p * p * (3.0 - 2.0 * p) + r.f[b + j] * h * p * p * (p - 1.0);
+                x[j] = between(r.x[a + j], r.f[a + j], r.x[b + j], r.f[b + j], h, p);
             }
         }
         self.model.fill(t, &x, &mut v);
@@ -801,10 +1064,59 @@ mod tests {
         let d = of("g = 9.81 m/s^2\nl = 1 m\ndiagram(t = 0..10 s)\n  θ'' = -g/l sin θ\n  θ(0) = 30°\n  v = l θ'");
         assert!(d.text().contains("m/s"), "{}", d.text());
     }
+    /// Height of a ball let fall from 1 m, exactly
+    fn ball(e: f64, t: f64) -> f64 {
+        let g = 9.81;
+        let (mut from, mut v) = ((2.0f64 / g).sqrt(), (2.0 * g).sqrt() * e);
+        if t < from { return 1.0 - g * t * t / 2.0 }
+        for _ in 0..400 {
+            let long = 2.0 * v / g;
+            if t < from + long { let s = t - from; return v * s - g * s * s / 2.0 }
+            from += long;
+            v *= e;
+        }
+        0.0
+    }
+    #[test]
+    fn events() {
+        for e in [0.95, 0.8, 0.5, 0.2, 0.05, 0.001] {
+            for test in ["h < 0", "h = 0", "0 > h", "h <= 0"] {
+                let d = of(&format!("diagram(t = 0..5)\n  h'' = -9.81\n  h(0) = 1\n  when {test}: h' = -{e} h'"));
+                near(&d, "h", |t| ball(e, t));
+                let end = (2.0f64 / 9.81).sqrt() * (1.0 + e) / (1.0 - e);
+                if end < 5.0 { assert!(d.rests().len() == 1 && (d.rests()[0].0 - end).abs() < 2e-3 && d.rests()[0].1 == "h", "{e} {test}: {:?} {end}", d.rests()) } else { assert!(d.rests().is_empty()) }
+            }
+        }
+        // It falls and stays
+        near(&of("diagram(t = 0..5)\n  h'' = -9.81\n  h(0) = 1\n  when h < 0: h' = 0"), "h", |t| ball(0.0, t));
+        // With units, and two values at once: the old ones count
+        let d = of("g = 9.81 m/s^2\ndiagram(t = 0..3 s)\n  h' = v\n  v' = -g\n  h(0) = 1 m\n  n' = 0 Hz\n  when h < 0 m: v = -0,9 v, n = n + 1");
+        near(&d, "h", |t| ball(0.9, t));
+        near(&d, "n", |t| { let mut n = 0.0; let (mut at, mut v) = ((2.0f64 / 9.81).sqrt(), (2.0f64 * 9.81).sqrt()); while at < t { n += 1.0; v *= 0.9; at += 2.0 * v / 9.81 } n });
+        near(&of("diagram(t = 0..5)\n  x' = 1\n  y' = 0\n  y(0) = 5\n  when t > 2: x = y, y = x"), "x", |t| if t < 2.0 { t } else { 3.0 + t });
+        // A saw, a clock that counts, a switch with two thresholds
+        near(&of("diagram(t = 0..5)\n  x' = 1\n  when x > 0.7: x = 0"), "x", |t| t % 0.7);
+        near(&of("diagram(t = 0..9)\n  x' = cos t\n  n' = 0\n  when x = 0.5: n = n + 1"), "n", |t| [0.5235987756, 2.6179938780, 6.8067840828, 8.9011791852].iter().filter(|a| **a < t).count() as f64);
+        near(&of("diagram(t = 0..9)\n  x' = cos t\n  n' = 0\n  when x > 0.5: n = n + 1"), "n", |t| [0.5235987756, 6.8067840828].iter().filter(|a| **a < t).count() as f64);
+        let d = of("diagram(t = 0..20)\n  T' = 2 on - 0.1 T\n  on' = 0\n  on(0) = 1\n  when T > 12: on = 0\n  when T < 9: on = 1");
+        assert!(d.rests().is_empty());
+        let i = d.signals.iter().position(|s| s.name == "T").unwrap();
+        assert!((400..2000).all(|k| (9.0 - 1e-4..12.0 + 1e-4).contains(&d.at(i, 9.2 + k as f64 * 0.0054))));
+        // One event sets off another: y falls below 0 by the jump of x
+        near(&of("diagram(t = 0..3)\n  x' = 1\n  n' = 0\n  when x > 1: x = -5\n  when x < -4: n = 7"), "n", |t| if t < 1.0 { 0.0 } else { 7.0 });
+        for (text, want) in [
+            ("when h < 0", "Write when h < 0: h' = -0.8 h'"), ("when h < 0: 5", "Write when h < 0: h' = -0.8 h'"),
+            ("when h < 0: y = 1", "Only a signal given by its rate can jump: y' = …, 0 if it is constant between the events"),
+            ("when h < 0: h = q", "q has no value"), ("when h < 1 m: h = 1", "Cannot join a plain number and m"),
+        ] {
+            match view(&format!("diagram(t = 0..5)\n  h' = -1\n  y = h\n  {text}")) { View::Error(e, _) => assert_eq!(e, want, "{text}"), v => panic!("{text}: {v:?}") }
+        }
+    }
     #[test]
     fn seconds_or_s() {
         near(&of("diagram(t = 0..4 s)\n  v = step(t - 2 s)"), "v", |t| if t < 2.0 { 0.0 } else { 1.0 });
         near(&of("diagram(t = 0..4 s)\n  v = tf(1/(1 + 2s), cos(t/(1 s)) 0 + 1)"), "v", |t| 1.0 - (-t / 2.0).exp());
+        near(&of("diagram(h, t = 0..4 s)\n  h'' = -9.81 m/s^2\n  h'(0) = 3 m/s\n  h(0) = 2 m s / (1 s)"), "h", |t| 2.0 + 3.0 * t - 9.81 * t * t / 2.0);
         near(&of("diagram(t = 0..4)\n  s = 3 + t\n  v = 2 s"), "v", |t| 6.0 + 2.0 * t);
     }
     #[test]

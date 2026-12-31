@@ -195,6 +195,16 @@ impl Layout<'_> {
                 self.at_least(&a[0], 1, size).then(self.unit(&a[1], size), gap)
             }
             ("define", 2) => self.lay(&a[0], size).then(self.sign_text("≔", size), size * 0.28).then(self.lay(&a[1], size), size * 0.28),
+            // when h < 0: h' ≔ …
+            ("when", 4..) if let Ex::Sym(sign) = &a[1] => {
+                let gap = size * 0.28;
+                let mut b = self.text("when", Style::Function, size).then(self.lay(&a[0], size), size * 0.35).then(self.sign_text(sign, size), gap).then(self.lay(&a[2], size), gap).then(self.sign_text(":", size), size * 0.1);
+                for (i, s) in a[3..].iter().enumerate() {
+                    if i > 0 { b = b.then(self.sign_text(",", size), size * 0.05) }
+                    b = b.then(self.lay(s, size), size * 0.4);
+                }
+                b
+            }
             ("matrix", _) => self.matrix(a, size),
             ("exact" | "decimal", 1) => self.lay(&a[0], size).then(self.sign_text("→", size), size * 0.3).then(self.text(n, Style::Unit, size), size * 0.3),
             ("mod", 2) => self.at_least(&a[0], 3, size).then(self.text("mod", Style::Function, size), size * 0.28).then(self.at_least(&a[1], 3, size), size * 0.28),

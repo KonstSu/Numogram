@@ -43,6 +43,8 @@ The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h ->
   onto a wire, a block or a free place, or click it for what is chosen; ⌫ takes the chosen block out or cuts the wire; double click chooses its
   text; right click for the rest. Each of these changes only the text of the lines, ⌘Z takes it back. Where blocks were moved to stands at
   the end of the notebook file; ⌘Z does not undo a move, *Arrange by Itself* does. Solved in the app itself (Dormand–Prince, relative error 1e-7 a step).
+- **Events**: `when h < 0: h' = -0.8 h'` in a diagram. The moment is found to the last digits, then the solver begins anew. What bounces without
+  end in a finite time comes to rest, and a note says when. A stiff system with events is refused so far.
 - **Julia** solves the stiff ones, whose parts differ much in speed (Rodas5P). The app notices them within milliseconds. Julia is needed only
   for these: installed by you, its solver set up once after a click, in a folder of the app; what is missing is loaded from Julia's package
   server into `~/.julia`. The first answer takes some seconds, a new system about 0.1 s, other numbers in it 1 or 2 ms. It stops after

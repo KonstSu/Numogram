@@ -1,7 +1,7 @@
 //! Changes a diagram by its blocks and wires. Each change is one of the text: the lines come back, and what was not touched stays as it was typed.
 //! A new line counts only if it reads as exactly what was meant.
 use crate::{
-    diagram::{Block, Diagram, Kind, Left, Spot, plainly, positive, split},
+    diagram::{Block, Diagram, Kind, Left, Spot, is_when, plainly, positive, split},
     expr::{Ex, num, sym},
     sheet::remark,
 };
@@ -253,7 +253,8 @@ impl<'a> Editor<'a> {
     }
     /// Lines that use a signal, besides its own
     fn used(&self, name: &str, but: usize) -> bool {
-        (0..self.lines.len()).any(|i| i != but && !matches!(split(crate::sheet::code(&self.lines[i])), Ok((Left::Start(..), _)) | Err(_)) && has_word(&self.lines[i][self.right(i)], name))
+        let event = |i: usize| { let c = crate::sheet::code(&self.lines[i]); is_when(c) && has_word(c, name) };
+        (0..self.lines.len()).any(|i| i != but && event(i) || i != but && !matches!(split(crate::sheet::code(&self.lines[i])), Ok((Left::Start(..), _)) | Err(_)) && has_word(&self.lines[i][self.right(i)], name))
     }
     fn delete_line(&mut self, name: &str, row: usize) -> Result<(), String> {
         let own = has_word(&self.lines[row][self.right(row)], name) && !self.lines[row].contains('\'');
@@ -274,7 +275,7 @@ impl<'a> Editor<'a> {
                 let source = plainly(&self.d.signals[self.d.blocks[b.inputs[0].0].signal.unwrap()].name);
                 for i in 0..self.lines.len() {
                     if i == row { continue }
-                    let r = self.right(i);
+                    let r = if is_when(&self.lines[i]) { 0..self.lines[i].len() } else { self.right(i) };
                     let new = renamed(&self.lines[i][r.clone()], &name, &source);
                     self.lines[i].replace_range(r, &new);
                 }
@@ -434,7 +435,7 @@ mod tests {
     #[test]
     fn whatever_is_done() {
         let mut done = 0;
-        for text in [LOOP, SWING, "diagram(t = 0..5)\n  x' = 10 (y - x)\n  y' = x (28 - z) - y\n  z' = x y - 8/3*z\n  x(0) = 1", "diagram(t = 0..5)\n  a = sin(2 t)\n  y = -(a + 1)/2*int(a, 1) - (3 - a)\n  q = max(a, y)"] {
+        for text in [LOOP, SWING, "diagram(t = 0..5)\n  x' = 10 (y - x)\n  y' = x (28 - z) - y\n  z' = x y - 8/3*z\n  x(0) = 1", "diagram(t = 0..5)\n  a = sin(2 t)\n  y = -(a + 1)/2*int(a, 1) - (3 - a)\n  q = max(a, y)", "diagram(t = 0..3)\n  h'' = -9.81 - 0.1 h'\n  h(0) = 1\n  n' = 0\n  y = 2 h + n\n  when h < 0: h' = -0.8 h', n = n + 1"] {
             let d = diagram(text).unwrap();
             let (l, h) = body(text);
             let n = d.blocks.len();
@@ -452,7 +453,7 @@ mod tests {
                 let new = format!("{}\n{}", l[..h].join("\n"), e.lines.join("\n"));
                 match diagram(&new) {
                     Ok(_) => {}
-                    Err(m) => assert!(["no memory", "Cannot", "infinity", "work for Julia", "beginning"].iter().any(|w| m.contains(w)), "{op:?} on\n{text}\ngave\n{new}\n{m}"),
+                    Err(m) => assert!(["no memory", "Cannot", "infinity", "work for Julia", "beginning", "with events"].iter().any(|w| m.contains(w)), "{op:?} on\n{text}\ngave\n{new}\n{m}"),
                 }
             }
         }

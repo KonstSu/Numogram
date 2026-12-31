@@ -105,7 +105,7 @@ pub const TEMPLATES: &[(&str, &[(&str, &str)])] = &[
         ("plot(□, x = □..□)", "plot of a function"), ("plot((□, □), x = □..□)", "plot of two functions"),
     ]),
     ("DIAGRAMS", &[
-        ("diagram(t = 0..□)\n  y = int(□)", "diagram: signals over time"), ("tf(□, □)", "transfer function in s"), ("int(□, □)", "integral with a start"), ("step(t - □)", "step"),
+        ("diagram(t = 0..□)\n  y = int(□)", "diagram: signals over time"), ("tf(□, □)", "transfer function in s"), ("int(□, □)", "integral with a start"), ("step(t - □)", "step"), ("when □ < 0: □ = □", "event in a diagram"),
     ]),
     ("ALGEBRA", &[
         ("□/(□)", "fraction"), ("(□)^□", "power"), ("sqrt(□)", "square root"), ("root(□, □)", "n-th root"), ("abs(□)", "absolute value"), ("exp(□)", "power of e"), ("log(□, □)", "logarithm to a base"), ("nCr(□, □)", "binomial coefficient"),
