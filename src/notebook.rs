@@ -2,7 +2,7 @@
 use crate::{
     expr::{Ex, tex_text},
     plot::Window,
-    sheet::{Row, View, code, remark},
+    sheet::{Row, View, code, in_body, remark},
 };
 use std::collections::HashMap;
 
@@ -13,7 +13,7 @@ const VIEW: &str = "#~ view ";
 pub fn to_file(text: &str, windows: &Windows) -> String {
     let mut out = text.to_string();
     for (i, line) in text.split('\n').enumerate() {
-        if let Some([a, b, c, d]) = windows.get(code(line)).filter(|_| line.contains("plot")) { out += &format!("\n{VIEW}{}: {a:e} {b:e} {c:e} {d:e}", i + 1) }
+        if let Some([a, b, c, d]) = windows.get(code(line)).filter(|_| line.contains("plot") || in_body(line)) { out += &format!("\n{VIEW}{}: {a:e} {b:e} {c:e} {d:e}", i + 1) }
     }
     out
 }
@@ -73,6 +73,12 @@ pub fn export(text: &str, rows: &[Row], format: Format, folder: &str) -> (String
         }
         let behind = said.map(|s| format!(" \\qquad \\text{{{}}}", tex_text(s))).unwrap_or_default();
         match (&row.view, &row.typed) {
+            (View::Diagram(..), Some(typed)) => {
+                plots.push(i);
+                out.push(formula(typed.latex() + &behind, false));
+                let file = format!("{folder}/plot-{}.{}", plots.len(), format.picture());
+                out.push(if tex { format!("\\begin{{center}}\n\\includegraphics[width=\\linewidth]{{\\detokenize{{{file}}}}}\n\\end{{center}}") } else { format!("![diagram]({})", address(&file)) });
+            }
             (View::Plot(p), _) => {
                 plots.push(i);
                 // Several curves have their names in the picture.

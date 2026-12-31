@@ -1,9 +1,11 @@
 //! Draws plots, and keeps where they are on the screen for the mouse.
 use crate::{
+    diagram::Diagram,
     ink::*,
     layout::{Block, Layout},
     plot::{self, Plot, Window},
     theme::{Rgb, Theme},
+    wires,
 };
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::*;
@@ -73,7 +75,7 @@ pub fn draw(line: usize, code: &str, plot: &Rc<Plot>, window: Window, outer: NSR
     let (ux, uy) = (plot.unit(0, &window), plot.unit(1, &window));
     let [x0, x1, y0, y1] = window;
     let layout = Layout { m: k.fonts };
-    let names: Vec<Block> = if plot.curves.len() > 1 { plot.curves.iter().map(|c| { let b = layout.lay(&c.name, size); let s = (size * 1.25 / b.height()).min(1.0); scaled(b, s) }).collect() } else { vec![] };
+    let names: Vec<Block> = if plot.curves.len() > 1 || plot.signals { plot.curves.iter().map(|c| { let b = layout.lay(&c.name, size); let s = (size * 1.25 / b.height()).min(1.0); scaled(b, s) }).collect() } else { vec![] };
 
     // Height first: the labels of y decide how much room is left for x.
     let nothing = uy.name.is_empty() && (-3..6).contains(&((y0.abs().max(y1.abs()) / uy.factor).log10().floor() as i32));
@@ -182,6 +184,7 @@ fn readout(place: &Place, p: NSPoint, k: &Look, ux: &plot::Unit, uy: &plot::Unit
 
 /// A plot for a document: on white, in the colours for paper, with the window that it has on the screen.
 pub struct Printed {
+    diagram: Option<Rc<Diagram>>,
     plot: Rc<Plot>,
     window: Window,
     size: f64,
@@ -203,15 +206,27 @@ define_class!(
             let t = Theme { panel: Rgb(0xFFFFFF, 1.0), ..crate::theme::PAPER };
             let look = Look { t: &t, fonts: &Fonts::new(p.size), size: p.size, hover: None, faint: false };
             let b = self.bounds();
-            draw(0, "", &p.plot, p.window, rect(2.0, 2.0, b.size.width - 6.0, b.size.height - 4.0), &look);
+            let mut top = 2.0;
+            if let Some(d) = &p.diagram {
+                let s = wires::arrange(&d.blocks, &|i| d.signals[i].shown(), look.fonts, p.size);
+                let k = s.scale(b.size.width - 6.0);
+                let left = (b.size.width - s.width * k) / 2.0;
+                wires::draw(&s, d, &p.plot, NSPoint::new(left, top), k, &wires::Look { t: &t, fonts: look.fonts, size: p.size, hover: None, faint: false });
+                top += s.height * k + p.size;
+            }
+            draw(0, "", &p.plot, p.window, rect(2.0, top, b.size.width - 6.0, b.size.height - 2.0 - top), &look);
         }
     }
 );
 /// PDF keeps its lines at every size; PNG has three dots for a point.
-pub fn printed(plot: &Rc<Plot>, window: Window, shape: f64, pdf: bool, mtm: MainThreadMarker) -> Option<Retained<NSData>> {
+pub fn printed(plot: &Rc<Plot>, diagram: Option<&Rc<Diagram>>, window: Window, shape: f64, pdf: bool, mtm: MainThreadMarker) -> Option<Retained<NSData>> {
     let size = 12.0;
-    let r = rect(0.0, 0.0, 460.0, (460.0 * shape).round());
-    let v = PrintedView::alloc(mtm).set_ivars(Printed { plot: plot.clone(), window, size });
+    let above = diagram.map_or(0.0, |d| {
+        let s = wires::arrange(&d.blocks, &|i| d.signals[i].shown(), &Fonts::new(size), size);
+        s.height * s.scale(454.0) + size
+    });
+    let r = rect(0.0, 0.0, 460.0, (460.0 * shape + above).round());
+    let v = PrintedView::alloc(mtm).set_ivars(Printed { diagram: diagram.cloned(), plot: plot.clone(), window, size });
     // SAFETY: the designated initialiser of NSView
     let v: Retained<PrintedView> = unsafe { msg_send![super(v), initWithFrame: r] };
     if pdf { return Some(v.dataWithPDFInsideRect(r)) }

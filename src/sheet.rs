@@ -1,6 +1,7 @@
 //! The sheet: lines of text in, results out. Everything is worked out again on every change.
 use crate::plot::{self, Plot, Range};
 use crate::{
+    diagram::{self, Diagram},
     eval::{self, No},
     expr::{self, Ex, Names, Statement, Trouble, call, sym},
     maxima::{Answers, Reply, assumption, readable},
@@ -17,6 +18,8 @@ pub enum View {
     /// A number, with its unit; fits on the line of the input.
     Value(Ex),
     Plot(Rc<Plot>),
+    /// Blocks and wires, and the course of the signals; stands below the last line of the body.
+    Diagram(Rc<Diagram>, Rc<Plot>),
     /// Something to typeset below the input.
     Formula(Ex),
     /// Maxima is at work.
@@ -40,10 +43,13 @@ pub struct Row {
     pub notes: Vec<String>,
     /// Question and answer that the result rests on, and how to say it.
     pub assumed: Vec<(String, String)>,
+    /// A line of the body of a diagram; and whether an older picture may stay below it for now.
+    pub within: bool,
+    pub keeps: bool,
 }
 impl Row {
     fn new(view: View) -> Row {
-        Row { view, typed: None, defines: None, plain: false, result: None, approx: None, notes: vec![], assumed: vec![] }
+        Row { view, typed: None, defines: None, plain: false, result: None, approx: None, notes: vec![], assumed: vec![], within: false, keeps: false }
     }
     pub fn text(&self) -> Option<String> {
         self.result.as_ref().map(Ex::text)
@@ -53,6 +59,7 @@ impl Row {
 enum Def {
     Var(Ex),
     Fun(Vec<String>, Ex, Env),
+    Diagram,
     /// Its value is still on the way, or it has none.
     Waiting,
     Broken,
@@ -60,6 +67,13 @@ enum Def {
 type Env = Rc<HashMap<String, Def>>;
 type External = Rc<HashMap<String, String>>;
 struct Scope(Env, External);
+/// The names inside a diagram: its signals before those of the sheet.
+struct Within<'a>(&'a Scope, &'a [String]);
+impl Names for Within<'_> {
+    fn function(&self, n: &str) -> bool { diagram::OWN.contains(&n) || (!self.1.iter().any(|x| x == n) && self.0.function(n)) }
+    fn variable(&self, n: &str) -> bool { self.1.iter().any(|x| x == n) || self.0.variable(n) }
+    fn external(&self, n: &str) -> bool { self.0.external(n) }
+}
 impl Names for Scope {
     fn function(&self, n: &str) -> bool {
         matches!(self.0.get(n), Some(Def::Fun(..)))
@@ -81,6 +95,8 @@ pub struct Sheet {
     pub rates: money::Known,
     /// Functions of Maxima and the packages they need.
     pub external: External,
+    /// Solved diagrams by all that went into them.
+    pub solved: std::cell::RefCell<HashMap<String, Rc<Diagram>>>,
 }
 enum Stop {
     Pending,
@@ -96,6 +112,21 @@ struct Found {
     question: Option<String>,
 }
 
+fn stopped(s: Stop) -> View {
+    match s { Stop::Pending => View::Pending, Stop::Wrong(s) => View::Error(s, false) }
+}
+/// `name = diagram(…`: the name, and what stands behind the bracket.
+pub fn header(code: &str) -> Option<(Option<&str>, &str)> {
+    let (left, inside) = code.split_once("diagram(")?;
+    let left = left.trim();
+    if left.is_empty() { return Some((None, inside)) }
+    let name = left.strip_suffix(":=").or_else(|| left.strip_suffix(['=', ':', '≔']))?.trim();
+    (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some((Some(name), inside))
+}
+/// The body of a diagram goes on as long as its lines are indented.
+pub fn in_body(line: &str) -> bool {
+    line.starts_with([' ', '\t']) && !line.trim().is_empty()
+}
 /// A line without its remark.
 pub fn code(line: &str) -> &str {
     line[..remark(line).unwrap_or(line.len())].trim()
@@ -110,7 +141,19 @@ impl Sheet {
         money::begin(text.split('\n').map(code), &self.rates);
         let mut env: Env = Rc::new(HashMap::new());
         let mut wanted = vec![];
-        let rows = text.split('\n').map(|line| self.line(line, &mut env, &mut wanted)).collect();
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut rows = vec![];
+        let mut solved = HashMap::new();
+        while rows.len() < lines.len() {
+            let at = rows.len();
+            if let Some((name, inside)) = header(code(lines[at])) {
+                let body = lines[at + 1..].iter().take_while(|l| in_body(l)).count();
+                rows.extend(self.diagram(name, inside, &lines[at + 1..at + 1 + body], &mut env, &mut solved));
+            } else {
+                rows.push(self.line(lines[at], &mut env, &mut wanted));
+            }
+        }
+        *self.solved.borrow_mut() = solved;
         (rows, wanted)
     }
     pub fn learn(&mut self, query: String, reply: Reply) {
@@ -256,9 +299,110 @@ impl Sheet {
         } else {
             View::Formula(found.result.clone())
         };
-        Row { view, typed: None, defines: None, plain: false, result: Some(found.result), approx: found.approx, notes, assumed: found.asked }
+        Row { view, typed: None, defines: None, plain: false, result: Some(found.result), approx: found.approx, notes, assumed: found.asked, within: false, keeps: false }
     }
 
+    /// `loop = diagram(t = 0..20 s)` and the lines of its body.
+    fn diagram(&self, name: Option<&str>, inside: &str, body: &[&str], env: &mut Env, solved: &mut HashMap<String, Rc<Diagram>>) -> Vec<Row> {
+        let mut rows: Vec<Row> = std::iter::once(false).chain(body.iter().map(|_| true)).map(|within| Row { within, ..Row::new(View::Empty) }).collect();
+        if let Some(n) = name { Rc::make_mut(env).insert(n.into(), Def::Diagram); }
+        let last = body.iter().rposition(|l| !code(l).is_empty()).map_or(0, |i| i + 1);
+        let outcome = self.worked_out(name, inside, body, env, solved, &mut rows);
+        if money::missed() {
+            rows[last].view = match &self.rates { Some(Err(e)) => View::Error(e.clone(), false), _ => View::Pending };
+        } else {
+            match outcome {
+                Ok((d, p)) => {
+                    if let Some(t) = d.stops() {
+                        let u = p.unit(0, &p.window);
+                        rows[last].notes.push(format!("Runs off to infinity at {} = {}", d.time, format!("{} {}", plot::readable(t / u.factor, (d.span.1 - d.span.0) / u.factor / 1000.0), u.name).trim_end()));
+                    }
+                    rows[last].view = View::Diagram(d, p);
+                }
+                Err((at, View::Error(s, soft))) => rows[at].view = View::Error(diagram::plainly(&s), soft),
+                Err((at, view)) => rows[at].view = view,
+            }
+        }
+        rows[last].keeps = !matches!(rows[last].view, View::Diagram(..));
+        rows
+    }
+    #[allow(clippy::type_complexity)]
+    fn worked_out(&self, name: Option<&str>, inside: &str, body: &[&str], env: &Env, solved: &mut HashMap<String, Rc<Diagram>>, rows: &mut [Row]) -> Result<(Rc<Diagram>, Rc<Plot>), (usize, View)> {
+        let scope = Scope(env.clone(), self.external.clone());
+        let fault = |at: usize, s: String| (at, View::Error(s, false));
+        let form = || fault(0, "Write diagram(t = 0..20), or diagram((y, u), t = 0..20 s)".into());
+        let trouble = |at: usize, t: Trouble| (at, match t { Trouble::Unfinished => View::Error("This is not finished".into(), true), Trouble::Wrong(s) => View::Error(s, false) });
+        // Its arguments have the form of those of a plot; the curves may be left out.
+        let inside = &diagram::readable(inside);
+        let read = |s: String| -> Result<(Vec<Ex>, bool), Trouble> {
+            let p = expr::parse(&s, &scope)?;
+            match p.what { Statement::Expr(Ex::Call(n, a)) if &*n == "plot" => Ok((a, p.unclosed)), _ => Err(Trouble::Unfinished) }
+        };
+        let (args, wish, unclosed) = match read(format!("plot(0, {inside}")) {
+            Ok((a, u)) if a.len() == 2 && matches!(&a[1], Ex::Eq(..)) => (a, false, u),
+            Err(Trouble::Unfinished) => return Err(trouble(0, Trouble::Unfinished)),
+            _ => read(format!("plot({inside}")).map(|(a, u)| (a, true, u)).map_err(|t| trouble(0, t))?,
+        };
+        let head = diagram::pretty(&call("diagram", args[usize::from(!wish)..].to_vec()), "t");
+        rows[0].typed = Some(match name { Some(n) => call("define", vec![sym(n), head]), None => head });
+        if unclosed { return Err((0, View::Error("A bracket is open".into(), true))) }
+        let asked = plot::asked(&args).map_err(|_| form())?;
+        let (Some(time), Some((from, to)), None) = (asked.x, asked.xs, asked.ys) else { return Err(form()) };
+        let wish: Vec<String> = if wish { asked.curves.iter().map(Ex::text).collect() } else { vec![] };
+        let bound_of = |e: &Ex| -> Result<eval::Quantity, (usize, View)> {
+            let e = self.resolve(e, env, &[], &mut vec![]).map_err(|s| (0, stopped(s)))?;
+            eval::eval(&e).map_err(|e| fault(0, plot::said(e)))
+        };
+        let asked = diagram::Asked { from: bound_of(&from)?, to: bound_of(&to)?, time };
+
+        // Names first: a line may use what stands below it.
+        let mut split = vec![];
+        let mut first = None;
+        for (i, l) in body.iter().enumerate() {
+            let c = code(l);
+            if c.is_empty() { continue }
+            match diagram::split(c) {
+                Ok((left, right)) => split.push((i + 1, left, right)),
+                Err(e) => { first.get_or_insert((i + 1, View::Error(e, true))); }
+            }
+        }
+        if split.is_empty() { return Err(first.unwrap_or((0, View::Error("Its signals stand below, each line indented: y = int(1 - y)".into(), true)))) }
+        let own = diagram::names(&split.iter().map(|s| s.1.clone()).collect::<Vec<_>>());
+        let mut bound = own.clone();
+        bound.extend([asked.time.clone(), "s".into()]);
+        let names = Within(&scope, &bound);
+        let mut lines = vec![];
+        for (at, left, right) in split {
+            let e = match expr::parse(&right, &names) {
+                Ok(p) if p.unclosed => Err((at, View::Error("A bracket is open".into(), true))),
+                Ok(expr::Parsed { what: Statement::Expr(e), doubtful, .. }) => {
+                    if doubtful { rows[at].notes.push(format!("Read as {}", diagram::pretty(&e, &asked.time).text())) }
+                    Ok(e)
+                }
+                Ok(_) => Err(fault(at, "Only one = in a line".into())),
+                Err(t) => Err(trouble(at, t)),
+            };
+            match e {
+                Ok(e) => {
+                    if let diagram::Left::Signal(x) | diagram::Left::Rate(x, _) = &left { rows[at].defines = Some(x.clone()) }
+                    rows[at].typed = Some(diagram::typed(&left, &e, &asked.time));
+                    match self.resolve(&e, env, &bound, &mut vec![]) {
+                        Ok(right) => lines.push(diagram::Line { at, left, typed: e, right }),
+                        Err(s) => { first.get_or_insert((at, stopped(s))); }
+                    }
+                }
+                Err(e) => { first.get_or_insert(e); }
+            }
+        }
+        if let Some(e) = first { return Err(e) }
+        let key = format!("{}{:?}{:?}{}", asked.time, asked.from, asked.to, lines.iter().map(|l| format!("{:?}{:?}{:?}\n", l.left, l.typed, l.right)).collect::<String>());
+        let known = self.solved.borrow().get(&key).cloned();
+        let d = match known { Some(d) => d, None => Rc::new(diagram::make(&asked, &lines).map_err(|(at, s)| fault(at, s))?) };
+        solved.insert(key, d.clone());
+        let which = d.chosen(&wish).map_err(|e| fault(0, e))?;
+        let p = Rc::new(plot::signals(&d, &which));
+        Ok((d, p))
+    }
     fn plot(&self, a: &[Ex], env: &Env, wanted: &mut Vec<String>) -> Result<Plot, Stop> {
         let asked = plot::asked(a).map_err(Stop::Wrong)?;
         let x = match asked.x {
@@ -320,6 +464,7 @@ impl Sheet {
                 }
                 Some(Def::Waiting) => { *stop = Some(Stop::Pending); e.clone() }
                 Some(Def::Broken) => { *stop = Some(Stop::Wrong(format!("{s} has an error above"))); e.clone() }
+                Some(Def::Diagram) => { *stop = Some(Stop::Wrong(format!("{s} is a diagram, not a value"))); e.clone() }
                 Some(Def::Fun(..)) => { *stop = Some(Stop::Wrong(format!("{s} is a function: {s}(…)"))); e.clone() }
                 None => match s.rsplit_once('_') {
                     // s_1: the first of s

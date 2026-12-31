@@ -3,6 +3,7 @@ mod app;
 mod bars;
 mod catalog;
 mod chart;
+mod diagram;
 mod eval;
 mod expr;
 mod hotkey;
@@ -20,6 +21,7 @@ mod suggest;
 mod tests;
 mod theme;
 mod units;
+mod wires;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -71,6 +73,7 @@ fn line(r: &sheet::Row) -> String {
         Ask { text, .. } => text.clone(),
         Error(e, _) => format!("! {e}"),
         Plot(p) => p.text(),
+        Diagram(d, _) => d.text(),
         Value(_) | Formula(_) => r.text().unwrap_or_default(),
     };
     if let Some(a) = &r.approx { t += &format!("  ≈ {}", a.text()) }

@@ -37,6 +37,9 @@ The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h ->
 - Angles are in radians: `sin 30°`.
 - A unit counts as one only behind a number: `5 V`, but `V` alone is a name. After `C = 100 nF` the text `3 C` means the
   variable, with a note; the long name `coulomb` is always the unit.
+- **Diagrams**: `diagram(t = 0..20)` and its signals on indented lines below, see SYNTAX.md. Wires have the colours of their curves; the
+  pointer on a wire with a name shows its signal. Solved in the app itself (Dormand–Prince, relative error 1e-7 a step). A system whose parts differ in speed
+  by more than about 1:100000 is refused, not guessed.
 - **Money**: `100 EUR -> RUR`. Rates of the day from [currency-api](https://github.com/fawazahmed0/exchange-api) (CC0, market rates, not those of a
   central bank). They are asked for only when a sheet has two currencies, stay in memory while the program runs, and are never written to the
   disk. The whole table is loaded, so no amount leaves the computer. Without a connection there is no conversion; it is tried again every 20 s.
@@ -58,6 +61,7 @@ The language is in [SYNTAX.md](SYNTAX.md). In short: `R = 4.7 kΩ`, `100 km/h ->
 | `src/num.rs`, `units.rs`, `eval.rs` | numbers (astro-float), units, the quick path without Maxima |
 | `src/expr.rs` | reading the input and Maxima's answers, writing text, LaTeX and Maxima |
 | `src/sheet.rs` | lines, names, what goes to Maxima, its answers kept for the next start |
+| `src/diagram.rs`, `wires.rs` | signals over time: units, solver, blocks; their places and the ways of the wires |
 | `src/money.rs` | currencies and their rates of today |
 | `src/maxima.rs`, `prelude.mac` | the process: started when first needed, stopped after 2 idle minutes, when its result is no longer wanted, or after 20 s |
 | `src/catalog.rs`, `suggest.rs` | constants, symbols, forms; the reader of Maxima's manual (kept in `manual.txt`); completion |

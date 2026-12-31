@@ -138,6 +138,29 @@ Pinch or ⌘ scroll zooms around the pointer (with ⌥ only x), dragging moves, 
 axis the wheel, two fingers, a pinch or dragging change that axis alone. The curve is computed anew for every
 view, so it stays sharp. A right click writes the view into the line or copies the picture.
 
+## Diagrams
+
+```
+Kp = 2
+Ki = 0.5
+diagram(t = 0..20)
+  e = 1 - y
+  u = Kp e + Ki int(e)
+  y = tf(1/(s^2 + s + 1), u)
+```
+
+The indented lines below `diagram` are its signals, in any order; Return indents the next one, and an empty line ends them. They are seen
+as blocks and wires, and their course is drawn. Everything of the sheet can be used: values, units, functions of your own.
+
+- `int(u)` is the integral over time from 0, `int(u, 5)` begins with 5.
+- `tf(G, u)` sends u through a transfer function, a fraction in s. s counts per second.
+- `x'' = -4 x` with `x(0) = 1` and `x'(0) = 0`: a signal given by its rate. Without a line for it, the beginning is 0.
+- `step(t - 2)` is 0 and from t = 2 on 1.
+- `diagram((y, u), t = 0..20)` draws only these signals. Else it is the last one, with those that have the same unit.
+- With units, time needs one too: `t = 0..20 s`; then `int` of volts gives volts times seconds.
+- A loop needs something with a memory, an `int` or a `tf`: `y = 1 - y` alone is no signal.
+- Behind a / everything up to the next sign with spaces belongs below, as in the whole language: write `-g sin θ / l` or `8/3*z`.
+
 ## Read as well
 
 ```numogram

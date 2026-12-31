@@ -1,5 +1,6 @@
 //! Plots without a window: a formula becomes a small program for f64, sampled anew for every view.
 use crate::{
+    diagram::Diagram,
     eval::{self, No, Quantity, Shown},
     expr::Ex,
     num::{self, Num},
@@ -11,34 +12,41 @@ pub const MOST: usize = 5;
 
 /// The program of a curve. Values are in SI units.
 #[derive(Clone, Debug)]
-enum Node {
+pub enum Node {
     K(f64),
-    X,
+    /// A variable by its place.
+    V(usize),
     F(fn(f64) -> f64, Box<Node>),
     G(fn(f64, f64) -> f64, Box<Node>, Box<Node>),
 }
 use Node::*;
 impl Node {
-    fn at(&self, x: f64) -> f64 {
+    pub fn at(&self, x: &[f64]) -> f64 {
         match self {
             K(v) => *v,
-            X => x,
+            V(i) => x[*i],
             F(f, a) => f(a.at(x)),
             G(f, a, b) => f(a.at(x), b.at(x)),
         }
     }
-    fn zero(&self) -> bool {
+    pub fn zero(&self) -> bool {
         matches!(self, K(v) if *v == 0.0)
     }
 }
 #[derive(Debug)]
 pub struct Curve {
     pub name: Ex,
-    program: Node,
+    source: Source,
+}
+#[derive(Debug)]
+enum Source {
+    Formula(Node),
+    /// A signal of a diagram.
+    Signal(Rc<Diagram>, usize),
 }
 impl Curve {
     pub fn at(&self, x: f64) -> f64 {
-        self.program.at(x)
+        match &self.source { Source::Formula(n) => n.at(&[x]), Source::Signal(d, i) => d.at(*i, x) }
     }
 }
 /// How the numbers of an axis are written: SI value / factor, then the unit.
@@ -59,6 +67,8 @@ pub struct Plot {
     /// The range was given in parts of π, or in degrees.
     pi: bool,
     degrees: bool,
+    /// The curves are signals of a diagram.
+    pub signals: bool,
 }
 /// Range of an axis as it was typed, with the values put in.
 pub struct Range(pub Quantity, pub Quantity, pub Ex);
@@ -83,50 +93,60 @@ pub fn make(x: &str, curves: Vec<(Ex, Ex)>, xs: Option<Range>, ys: Option<Range>
     let (pi, degrees) = (has("π"), has("°") || has("deg"));
     let (x0, x1, xdim, xshown) = match &xs { Some(r) => bounds(r, x)?, None => (-10.0, 10.0, NONE, None) };
     let mut made: Vec<Curve> = vec![];
+    let mut something = false;
     let (mut ydim, mut yshown) = (None, None);
     for (name, e) in curves {
-        let (program, dim) = compile(&e, x, &xdim)?;
+        let (program, dim) = compile(&e, &[(x.to_string(), xdim)])?;
         if let Ex::Conv(_, u) = &e && let Ok(q) = eval::eval(u) { yshown = q.shown }
         if !program.zero() {
+            something = true;
             match ydim {
                 None => ydim = Some(dim),
                 Some(d) if d != dim => return Err(said(clash(&d, &dim, "draw together"))),
                 _ => {}
             }
         }
-        made.push(Curve { name, program });
+        made.push(Curve { name, source: Source::Formula(program) });
     }
     let mut ydim = ydim.unwrap_or(NONE);
     let (y0, y1) = match &ys {
         Some(r) => {
             let (a, b, dim, shown) = bounds(r, "y")?;
-            if dim != ydim && made.iter().any(|c| !c.program.zero()) { return Err(said(clash(&dim, &ydim, "draw together"))) }
+            if dim != ydim && something { return Err(said(clash(&dim, &ydim, "draw together"))) }
             ydim = dim;
             yshown = yshown.or(shown);
             (a, b)
         }
         None => fitting(&made, x0, x1),
     };
-    Ok(Plot { x: x.into(), curves: made, window: [x0, x1, y0, y1], dims: [xdim, ydim], wished: [xshown, yshown], pi: pi && xdim == NONE, degrees })
+    Ok(Plot { x: x.into(), curves: made, window: [x0, x1, y0, y1], dims: [xdim, ydim], wished: [xshown, yshown], pi: pi && xdim == NONE, degrees, signals: false })
 }
-fn said(n: No) -> String {
+/// The course of signals that have one unit in common.
+pub fn signals(d: &Rc<Diagram>, which: &[usize]) -> Plot {
+    let curves: Vec<Curve> = which.iter().map(|i| Curve { name: d.signals[*i].shown(), source: Source::Signal(d.clone(), *i) }).collect();
+    let (x0, x1) = d.span;
+    let (y0, y1) = fitting(&curves, x0, x1);
+    let ydim = which.iter().map(|i| d.signals[*i].dim).find(|d| *d != NONE).unwrap_or(NONE);
+    Plot { x: d.time.clone(), curves, window: [x0, x1, y0, y1], dims: [d.tdim, ydim], wished: [d.tshown.clone(), None], pi: false, degrees: false, signals: true }
+}
+pub fn said(n: No) -> String {
     match n { No::Wrong(s) => s, No::NotReal => "This has no real value".into() }
 }
-fn clash(a: &Dim, b: &Dim, what: &str) -> No {
+pub fn clash(a: &Dim, b: &Dim, what: &str) -> No {
     let q = |d: &Dim| Quantity { v: num::int(1), dim: *d, shown: None };
     eval::same(&q(a), &q(b), what).err().unwrap_or(No::NotReal)
 }
 
-type C = Result<(Node, Dim), String>;
-fn compile(e: &Ex, x: &str, xdim: &Dim) -> C {
-    if !e.any(&|e| matches!(e, Ex::Sym(s) if &**s == x)) {
+pub type C = Result<(Node, Dim), String>;
+pub fn compile(e: &Ex, vars: &[(String, Dim)]) -> C {
+    if !e.any(&|e| matches!(e, Ex::Sym(s) if vars.iter().any(|v| *v.0 == **s))) {
         return match eval::eval(e) {
             Ok(q) => Ok((K(float(&q.v)), q.dim)),
             Err(No::NotReal) => Ok((K(f64::NAN), NONE)),
             Err(No::Wrong(s)) => Err(s),
         };
     }
-    let go = |e: &Ex| compile(e, x, xdim);
+    let go = |e: &Ex| compile(e, vars);
     let plain = |e: &Ex, what: &str| -> Result<Node, String> {
         let (a, d) = go(e)?;
         if d == NONE { Ok(a) } else { Err(format!("{what} needs a plain number, without a unit")) }
@@ -139,7 +159,10 @@ fn compile(e: &Ex, x: &str, xdim: &Dim) -> C {
         Ok((a.0, b.0, d))
     };
     Ok(match e {
-        Ex::Sym(_) => (X, *xdim),
+        Ex::Sym(s) => {
+            let i = vars.iter().position(|v| *v.0 == **s).unwrap();
+            (V(i), vars[i].1)
+        }
         Ex::Neg(a) => { let (a, d) = go(a)?; (f(|a| -a, a), d) }
         Ex::Pct(a) => (f(|a| a / 100.0, plain(a, "%")?), NONE),
         Ex::Fact(a) => (f(|a| gamma(a + 1.0), plain(a, "A factorial")?), NONE),
@@ -205,6 +228,8 @@ fn compile(e: &Ex, x: &str, xdim: &Dim) -> C {
                 ("mod", 2) => { let (l, r, d) = alike(go(&a[0])?, go(&a[1])?, "divide")?; (g(|a, b| a - b * (a / b).floor(), l, r), d) }
                 ("atan2", 2) => { let (l, r, _) = alike(go(&a[0])?, go(&a[1])?, "compare")?; (g(f64::atan2, l, r), NONE) }
                 ("log", 2) => (g(|b, v| v.ln() / b.ln(), plain(&a[0], "log")?, plain(&a[1], "log")?), NONE),
+                // On from here: step(t - 2 s)
+                ("step", 1) => (f(|v| if v.is_nan() { v } else if v >= 0.0 { 1.0 } else { 0.0 }, go(&a[0])?.0), NONE),
                 ("floor", 1) => one(f64::floor)?,
                 ("ceil", 1) => one(f64::ceil)?,
                 ("round", 1) => one(f64::round)?,
@@ -234,10 +259,10 @@ fn compile(e: &Ex, x: &str, xdim: &Dim) -> C {
                 _ => return Err(format!("{name} cannot be drawn")),
             }
         }
-        Ex::Num(_) | Ex::Unit(_) | Ex::Val(..) => unreachable!("has no {x}"),
+        Ex::Num(_) | Ex::Unit(_) | Ex::Val(..) => unreachable!("has no name in it"),
     })
 }
-fn power_of(d: &Dim, k: f64) -> Result<Dim, String> {
+pub fn power_of(d: &Dim, k: f64) -> Result<Dim, String> {
     let mut out = NONE;
     for i in 0..9 {
         let v = d[i] as f64 * k;

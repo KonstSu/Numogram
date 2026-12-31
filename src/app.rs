@@ -4,6 +4,7 @@ use crate::{
     bars::{self, List, Status},
     catalog::{self, Function},
     chart::{self, Part, Place},
+    diagram::Diagram,
     expr::Ex,
     hotkey::HotKey,
     ink::*,
@@ -12,9 +13,10 @@ use crate::{
     notebook::{self, Format, Windows},
     panel::{self, Keys, Side},
     plot::{self, Plot},
-    sheet::{Row, Sheet, View, code, remark},
+    sheet::{Row, Sheet, View, code, header, remark},
     suggest,
     theme::{self, Rgb, Theme},
+    wires::{self, Scheme},
 };
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::{AnyObject, ProtocolObject, Sel}, sel};
 use objc2_app_kit::*;
@@ -31,6 +33,8 @@ use std::{
 const GUTTER: f64 = 52.0;
 const RIGHT: f64 = 22.0;
 const TOP: f64 = 16.0;
+/// Of the lines of a diagram, in sizes of the text
+const INDENT: f64 = 1.2;
 const EXAMPLES: &str = "## Low-pass filter\nR_1 = 4.7 kΩ\nC = 100 nF\nf_0 = 1/(2π R_1 C)   # the corner\n\n## Light\nλ = 532 nm\nE = h_P c_0/λ -> eV\n\n## Symbols, by Maxima\nint(x^2 sin(x), x)\nsum_(k=1)^inf 1/k^2\nx^2 - 3x = 1\nM = (1, 2; 3, 4)\ninv(M)\n";
 
 #[derive(Serialize, Deserialize)]
@@ -75,6 +79,8 @@ struct Shown {
     input: Option<Block>,
     output: Option<Block>,
     plot: Option<Rc<Plot>>,
+    diagram: Option<Rc<Diagram>>,
+    scheme: Option<Rc<Scheme>>,
     small: Vec<(String, Option<Hit>)>,
     /// The result stands at the right end of the input.
     beside: bool,
@@ -109,6 +115,11 @@ pub struct App {
     plots: RefCell<Vec<Place>>,
     windows: RefCell<Windows>,
     hover: Cell<Option<NSPoint>>,
+    /// Height of the sheet with everything drawn below its last line
+    least: Cell<f64>,
+    /// Diagrams on the screen: line, place, scale; and the wire under the pointer.
+    schemes: RefCell<Vec<(usize, NSRect, f64, Rc<Scheme>)>>,
+    over: Cell<Option<(usize, usize, NSPoint)>>,
     drag: Cell<Option<(usize, Part, NSPoint)>>,
     /// Whether the running scroll belongs to an axis, and when it last moved.
     wheel: Cell<Option<(bool, Instant)>>,
@@ -147,6 +158,13 @@ define_class!(
     #[name = "CalcPaper"]
     struct Paper;
     impl Paper {
+        // AppKit puts minSize back to the height of the window whenever it likes (a scroller appears),
+        // and it does not count the space below the last line. So the sheet itself insists on its height.
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, s: NSSize) {
+            let least = app().map_or(0.0, |a| a.least.get());
+            let _: () = unsafe { msg_send![super(self), setFrameSize: NSSize::new(s.width, s.height.max(least))] };
+        }
         #[unsafe(method(drawViewBackgroundInRect:))]
         fn draw_back(&self, dirty: NSRect) {
             if let Some(a) = app() { a.draw_back(self, dirty) }
@@ -242,7 +260,7 @@ impl Paper {
             let m = NSMenu::new(self.mtm());
             let tag = l.line as isize + 1;
             item(&m, "Original View", sel!(plotReset:), "", tag);
-            item(&m, "Write This View into the Line", sel!(plotWrite:), "", tag);
+            if !l.plot.signals { item(&m, "Write This View into the Line", sel!(plotWrite:), "", tag) }
             item(&m, "Copy Picture", sel!(plotCopy:), "", tag);
             return Some(m);
         }
@@ -738,9 +756,9 @@ impl App {
             let width = v.bounds().size.width - GUTTER - RIGHT;
             let shape = chart::height(width, self.settings.borrow().size) / width;
             for (n, line) in plots.iter().enumerate() {
-                let View::Plot(p) = &rows[*line].view else { continue };
+                let (p, d) = match &rows[*line].view { View::Plot(p) => (p, None), View::Diagram(d, p) => (p, Some(d)), _ => continue };
                 let window = text.split('\n').nth(*line).and_then(|l| self.windows.borrow().get(code(l)).copied()).unwrap_or(p.window);
-                let data = chart::printed(p, window, shape, format == Format::Latex, v.mtm()).ok_or_else(|| std::io::Error::other("A plot could not be drawn"))?;
+                let data = chart::printed(p, d, window, shape, format == Format::Latex, v.mtm()).ok_or_else(|| std::io::Error::other("A plot could not be drawn"))?;
                 std::fs::write(to.join(format!("plot-{}.{}", n + 1, format.picture())), data.to_vec())?;
             }
             std::fs::write(file, document)
@@ -776,10 +794,12 @@ impl App {
         if busy && self.waiting.get().is_none() { self.waiting.set(Some(Instant::now())) }
         if !busy { self.waiting.set(None) }
         let calm = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
-        let mut old = std::mem::take(&mut *self.shown.borrow_mut()).into_iter();
+        let old = std::mem::take(&mut *self.shown.borrow_mut());
+        let pictures: Vec<_> = old.iter().enumerate().filter_map(|(i, s)| Some((i, s.diagram.clone()?, s.plot.clone()?))).collect();
+        let mut old = old.into_iter().enumerate();
         let mut fresh = false;
         let new = rows.into_iter().map(|row| {
-            let before = old.next();
+            let (at, before) = old.next().map_or((usize::MAX, None), |(i, s)| (i, Some(s)));
             let born = before.as_ref().and_then(|b| if b.row.view == View::Pending && row.result.is_some() && !calm { fresh = true; Some(Instant::now()) } else { b.born });
             // The last result stays, faint, until the new one is there.
             // So does the last plot while its line is being typed.
@@ -788,8 +808,15 @@ impl App {
                 View::Pending | View::Error(_, true) => before.as_ref().and_then(|b| b.plot.clone()),
                 _ => None,
             };
+            let (diagram, plot) = match &row.view {
+                View::Diagram(d, p) => (Some(d.clone()), Some(p.clone())),
+                // While a line of the body is being typed; it may be a new one, below the old picture.
+                _ if row.keeps => pictures.iter().min_by_key(|p| p.0.abs_diff(at)).filter(|p| p.0.abs_diff(at) < 3 || at == usize::MAX).map_or((None, None), |p| (Some(p.1.clone()), Some(p.2.clone()))),
+                _ if row.within => (None, None),
+                _ => (None, plot),
+            };
             let output = if row.view == View::Pending { before.and_then(|b| b.output) } else { None };
-            Shown { row, input: None, output, plot, small: vec![], beside: false, up: 0.0, down: 0.0, total: 0.0, born }
+            Shown { row, input: None, output, plot, diagram, scheme: None, small: vec![], beside: false, up: 0.0, down: 0.0, total: 0.0, born }
         }).collect();
         *self.shown.borrow_mut() = new;
         self.arrange();
@@ -909,6 +936,11 @@ impl App {
                         s.down = s.down.max(b.down + pad * 1.5);
                     }
                     Some(b) => under += b.height() + size * 1.15,
+                    None if let (Some(d), Some(_)) = (&s.diagram, &s.plot) => {
+                        let scheme = wires::arrange(&d.blocks, &|i| d.signals[i].shown(), &*fonts, size);
+                        under += scheme.height * scheme.scale(width) + size * 1.2 + chart::height(width, size) + size * 0.8;
+                        s.scheme = Some(Rc::new(scheme));
+                    }
                     None if s.plot.is_some() => under += chart::height(width, size) + size * 0.8,
                     None if s.row.view == View::Pending => under += size * 1.7,
                     _ => {}
@@ -928,6 +960,8 @@ impl App {
         time("  dress", t);
         self.hits.borrow_mut().clear();
         self.plots.borrow_mut().clear();
+        self.schemes.borrow_mut().clear();
+        self.over.set(None);
         if self.hover.take().is_some() { self.hint() }
         v.setNeedsDisplay(true);
     }
@@ -1002,9 +1036,10 @@ impl App {
         let (v, Some(scroll)) = (self.view(), self.scroll.get()) else { return };
         let seen = scroll.contentSize();
         let foot = self.bases.borrow().len().checked_sub(1).and_then(|i| self.foot(i)).unwrap_or(0.0);
-        let least = NSSize::new(seen.width.min(v.minSize().width), seen.height.max((foot + TOP).ceil()));
-        if v.minSize() != least { v.setMinSize(least) }
+        self.least.set(seen.height.max((foot + TOP).ceil()));
         v.sizeToFit();
+        let now = v.frame().size;
+        if now.height < self.least.get() { v.setFrameSize(NSSize::new(now.width, self.least.get())) }
         // What has just grown under the line being typed comes into sight, if the line itself is in sight.
         let line = *self.active().start();
         let grown = self.foot(line).map(|f| (line, f));
@@ -1158,7 +1193,11 @@ impl App {
             if dressed.get(i) == Some(&true) {
                 end = GUTTER;
                 if let Some(b) = &s.input {
-                    formula(b, &fonts, &t, Paint::Input, GUTTER, base);
+                    if s.row.within {
+                        end += size * INDENT;
+                        fill(rect(GUTTER + 2.0, top + 2.0, 1.0, s.up + s.down - 4.0), t.dim.fade(0.6), 0.0);
+                    }
+                    formula(b, &fonts, &t, Paint::Input, end, base);
                     end += b.width;
                     if let Some(r) = remark(line) {
                         let r = line[r..].trim_start_matches(['#', '/', ' ']);
@@ -1214,8 +1253,20 @@ impl App {
                 let key = code(line);
                 let window = self.windows.borrow().get(key).copied().unwrap_or(p.window);
                 let w = width - GUTTER - RIGHT;
-                let outer = rect(GUTTER, base + s.down, w, chart::height(w, size));
-                let look = chart::Look { t: &t, fonts: &fonts, size, hover: self.hover.get(), faint: !matches!(s.row.view, View::Plot(_)) };
+                let mut from = base + s.down;
+                let faint = !matches!(s.row.view, View::Plot(_) | View::Diagram(..));
+                if let (Some(d), Some(scheme)) = (&s.diagram, &s.scheme) {
+                    let k = scheme.scale(w);
+                    let place = rect(GUTTER, from, scheme.width * k, scheme.height * k);
+                    let hover = self.over.get().filter(|o| o.0 == i).map(|o| o.1);
+                    wires::draw(scheme, d, p, place.origin, k, &wires::Look { t: &t, fonts: &fonts, size, hover, faint });
+                    let mut schemes = self.schemes.borrow_mut();
+                    schemes.retain(|o| o.0 != i);
+                    schemes.push((i, place, k, scheme.clone()));
+                    from += place.size.height + size * 1.2;
+                }
+                let outer = rect(GUTTER, from, w, chart::height(w, size));
+                let look = chart::Look { t: &t, fonts: &fonts, size, hover: self.hover.get(), faint };
                 let place = chart::draw(i, key, p, window, outer, &look);
                 let mut plots = self.plots.borrow_mut();
                 plots.retain(|o| o.line != i);
@@ -1242,6 +1293,10 @@ impl App {
                 }
             }
         }
+        // Above everything else: the signal under the pointer
+        if let Some((line, net, p)) = self.over.get() && let Some(s) = shown.get(line) && let (Some(d), Some(scheme)) = (&s.diagram, &s.scheme) && let Some(signal) = scheme.nets[net].signal {
+            wires::glance(d, signal, p, rect(GUTTER, 0.0, width - GUTTER - RIGHT, 0.0), &wires::Look { t: &t, fonts: &fonts, size, hover: None, faint: false });
+        }
         let new = *self.hits.borrow() != hits;
         *self.hits.borrow_mut() = hits;
         if new && let Some(w) = v.window() { w.invalidateCursorRectsForView(v) }
@@ -1257,7 +1312,8 @@ impl App {
             if p.y >= top && p.y < top + s.total {
                 let b = s.input.as_ref().filter(|_| self.dressed.borrow()[i])?;
                 let code: Vec<char> = line.chars().take(line[..remark(line).unwrap_or(line.len())].trim_end().chars().count()).collect();
-                let k = (((p.x - GUTTER) / b.width).clamp(0.0, 1.0) * code.len() as f64).round() as usize;
+                let shift = if s.row.within { self.settings.borrow().size * INDENT } else { 0.0 };
+                let k = (((p.x - GUTTER - shift) / b.width).clamp(0.0, 1.0) * code.len() as f64).round() as usize;
                 return Some(at + units(&code[..k].iter().collect::<String>()));
             }
             at += units(line) + 1;
@@ -1349,7 +1405,23 @@ impl App {
         true
     }
     /// The part of a plot under the pointer.
+    fn wire_at(&self, p: NSPoint) -> Option<(usize, usize, NSPoint)> {
+        self.schemes.borrow().iter().find_map(|(line, r, k, s)| {
+            if !inside(p, rect(r.origin.x - 6.0, r.origin.y, r.size.width + 12.0, r.size.height)) { return None }
+            s.net_at(((p.x - r.origin.x) / k, (p.y - r.origin.y) / k), 7.0 / k).map(|n| (*line, n, p))
+        })
+    }
     fn hovers(&self, p: Option<NSPoint>) -> Option<Part> {
+        let wire = p.and_then(|p| self.wire_at(p));
+        let was = self.over.replace(wire);
+        if wire != was {
+            let size = self.settings.borrow().size;
+            for (line, ..) in wire.iter().chain(&was) {
+                if let Some((_, r, ..)) = self.schemes.borrow().iter().find(|s| s.0 == *line) {
+                    self.view().setNeedsDisplayInRect(rect(0.0, r.origin.y - 4.0, self.view().bounds().size.width, r.size.height + size * 8.0));
+                }
+            }
+        }
         let now = p.and_then(|p| self.plot_at(p));
         let old = self.hover.replace(p.filter(|_| now.is_some()));
         let before = old.and_then(|p| self.plot_at(p));
@@ -1368,7 +1440,8 @@ impl App {
         here
     }
     fn write_window(&self, line: usize) {
-        let Some(l) = self.plot_of(line) else { return };
+        // The window of a diagram is its time, and that stands in its head.
+        let Some(l) = self.plot_of(line).filter(|l| !l.plot.signals) else { return };
         let text = self.text();
         let Some(old) = text.split('\n').nth(line) else { return };
         let Some(new) = plot::with_arguments(old, &l.plot.arguments(&l.window)) else { return };
@@ -1379,8 +1452,10 @@ impl App {
         let Some(l) = self.plot_of(line) else { return };
         self.hovers(None);
         let v = self.view();
-        let Some(rep) = v.bitmapImageRepForCachingDisplayInRect(l.outer) else { return };
-        v.cacheDisplayInRect_toBitmapImageRep(l.outer, &rep);
+        // With the blocks above it
+        let all = self.schemes.borrow().iter().find(|s| s.0 == line).map_or(l.outer, |s| rect(l.outer.origin.x, s.1.origin.y, l.outer.size.width, l.outer.origin.y + l.outer.size.height - s.1.origin.y));
+        let Some(rep) = v.bitmapImageRepForCachingDisplayInRect(all) else { return };
+        v.cacheDisplayInRect_toBitmapImageRep(all, &rep);
         // SAFETY: no properties are needed for PNG
         let Some(png) = (unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }) else { return };
         let b = NSPasteboard::generalPasteboard();
@@ -1509,6 +1584,19 @@ impl App {
         // Return works out the whole line, wherever the cursor is in it; ⌥↩ splits the line.
         if c == sel!(insertNewline:) && !self.before_cursor().trim().is_empty() {
             self.view().setSelectedRange(NSRange::new(self.end_of_line(), 0));
+            // The body of a diagram goes on by itself, and ends with an empty line.
+            let line = self.before_cursor();
+            let row = self.text()[..].encode_utf16().take(selection(self.view()).location).filter(|c| *c == 10).count();
+            let within = self.shown.borrow().get(row).is_some_and(|s| s.row.within);
+            if within || header(code(&line)).is_some() {
+                unsafe { self.view().insertText_replacementRange(&NSString::from_str("\n  "), selection(self.view())) };
+                return true;
+            }
+        } else if c == sel!(insertNewline:) && !self.before_cursor().is_empty() {
+            let n = units(&self.before_cursor());
+            let at = selection(self.view()).location;
+            unsafe { self.view().insertText_replacementRange(&NSString::from_str(""), NSRange::new(at - n, n)) };
+            return true;
         }
         c == sel!(complete:) && { self.suggest(); true }
     }
@@ -1771,6 +1859,16 @@ impl App {
                 let clip = self.scroll.get().unwrap().contentView().bounds();
                 println!("sheet {:.0} last line {:.0} seen {:.0}..{:.0}", v.frame().size.height, self.foot(self.shown.borrow().len() - 1).unwrap_or(0.0), clip.origin.y, clip.origin.y + clip.size.height);
             }
+            "over" => {
+                // over LINE SIGNAL: the pointer on its block
+                let (line, name) = rest.split_once(' ').unwrap();
+                let (_, r, k, s) = self.schemes.borrow().iter().find(|s| s.0 == line.parse::<usize>().unwrap()).unwrap().clone();
+                let d = self.shown.borrow()[line.parse::<usize>().unwrap()].diagram.clone().unwrap();
+                let i = d.blocks.iter().position(|b| b.signal.is_some_and(|x| d.signals[x].name == name)).unwrap();
+                let _ = self.hovers(Some(NSPoint::new(r.origin.x + s.blocks[i].x * k, r.origin.y + s.blocks[i].y * k)));
+                println!("over {:?}", self.over.get());
+            }
+            "text" => println!("{:?}", self.text()),
             "state" => println!("hidden {} active {}", NSApplication::sharedApplication(v.mtm()).isHidden(), NSApplication::sharedApplication(v.mtm()).isActive()),
             "write" => self.write_window(rest.parse().unwrap()),
             "copyplot" => { self.copy_plot(rest.parse().unwrap()); println!("png {:?}", NSPasteboard::generalPasteboard().dataForType(unsafe { NSPasteboardTypePNG }).map(|d| d.len())) }
@@ -1943,7 +2041,7 @@ pub fn run() {
         has_maxima: maxima::program().is_some(),
         folder, maxima, started,
         shown: RefCell::default(), styled: RefCell::default(), bases: RefCell::default(), dressed: RefCell::default(), before_first: Cell::new(0.0), edited: Cell::new(None),
-        plots: RefCell::default(), windows: RefCell::new(settings.windows.clone()), hover: Cell::new(None), drag: Cell::new(None), wheel: Cell::new(None), fetching: Cell::new(false), fetched: Cell::new(None), hotkey: RefCell::new(None),
+        plots: RefCell::default(), windows: RefCell::new(settings.windows.clone()), hover: Cell::new(None), least: Cell::new(0.0), schemes: RefCell::default(), over: Cell::new(None), drag: Cell::new(None), wheel: Cell::new(None), fetching: Cell::new(false), fetched: Cell::new(None), hotkey: RefCell::new(None),
         hits: RefCell::default(), copied: Cell::new(None), pulse: RefCell::default(), waiting: Cell::new(None), typing: Cell::new(false),
         window: OnceCell::new(), view: OnceCell::new(), scroll: OnceCell::new(), side: OnceCell::new(), status: OnceCell::new(), list: OnceCell::new(),
         drawn: Cell::new(false), delegate: delegate.clone(),

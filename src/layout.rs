@@ -54,7 +54,7 @@ pub struct Layout<'a> {
     pub m: &'a dyn Measure,
 }
 impl Layout<'_> {
-    fn text(&self, s: &str, style: Style, size: f64) -> Block {
+    pub fn text(&self, s: &str, style: Style, size: f64) -> Block {
         Block { width: self.m.width(s, style, size), up: size * 0.72, down: size * 0.22, marks: vec![(0.0, 0.0, Mark::Text(s.into(), style, size))] }
     }
     fn roman(&self, s: &str, size: f64) -> Block {
@@ -211,10 +211,10 @@ impl Layout<'_> {
                 b
             }
             // Curves are a list with brackets here; elsewhere lists are solutions side by side.
-            ("plot", 1..) if matches!(&a[0], Ex::List(_)) => {
+            ("plot" | "diagram", 1..) if matches!(&a[0], Ex::List(_)) => {
                 let mut a = a.to_vec();
                 if let Ex::List(l) = &a[0] { a[0] = crate::expr::call("", l.clone()) }
-                self.call("plot", &a, size)
+                self.call(n, &a, size)
             }
             ("range", 2) => self.lay(&a[0], size).then(self.sign_text("..", size), size * 0.12).then(self.lay(&a[1], size), size * 0.12),
             // ISO 80000-2: lg to 10, lb to 2, log only with its base
