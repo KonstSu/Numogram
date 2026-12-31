@@ -9,6 +9,7 @@ use crate::{
     hotkey::HotKey,
     ink::*,
     layout::{Block, Layout, Mark, Measure, Style},
+    julia::{self, Julia},
     maxima::{self, Maxima, Reply, choices},
     notebook::{self, Format, Windows},
     panel::{self, Keys, Side},
@@ -108,8 +109,11 @@ pub struct App {
     pub settings: RefCell<Settings>,
     pub theme: Cell<Theme>,
     sheet: RefCell<Sheet>,
+    /// Systems that Julia was asked for
+    asked: RefCell<HashSet<julia::Task>>,
     maxima: Maxima,
     has_maxima: bool,
+    julia: Julia,
     pub functions: RefCell<Vec<Function>>,
     fonts: RefCell<Fonts>,
     shown: RefCell<Vec<Shown>>,
@@ -311,6 +315,7 @@ define_class!(
             if let Some(a) = app() {
                 a.save();
                 a.maxima.quit();
+                a.julia.quit();
             }
         }
         #[unsafe(method(applicationDidResignActive:))]
@@ -829,6 +834,14 @@ impl App {
             for q in &wanted {
                 if !sheet.cache.contains_key(q) && sent.insert(q) { self.maxima.ask(q.clone(), sheet.answers.clone()) }
             }
+        }
+        {
+            let sheet = self.sheet.borrow();
+            let tasks = sheet.tasks.borrow();
+            self.julia.want(tasks.iter().cloned().collect());
+            let mut asked = self.asked.borrow_mut();
+            asked.retain(|t| tasks.contains(t));
+            for t in tasks.iter() { if asked.insert(t.clone()) { self.julia.ask(t.clone()) } }
         }
         let busy = rows.iter().any(|r| r.view == View::Pending);
         if busy && self.waiting.get().is_none() { self.waiting.set(Some(Instant::now())) }
@@ -1367,10 +1380,24 @@ impl App {
         }
         None
     }
+    /// Only after a click: it may load something from the net.
+    fn set_up_julia(&self) {
+        self.sheet.borrow_mut().julia = julia::State::SettingUp;
+        self.refresh();
+        let folder = self.folder.join("julia");
+        std::thread::spawn(move || {
+            let done = julia::set_up(&folder);
+            dispatch2::DispatchQueue::main().exec_async(move || if let Some(a) = app() {
+                a.sheet.borrow_mut().julia = match done { Ok(()) => julia::State::Ready, Err(e) => julia::State::Failed(e) };
+                a.refresh();
+            });
+        });
+    }
     fn click(&self, p: NSPoint) -> bool {
         let Some((_, line, hit)) = self.hits.borrow().iter().rev().find(|h| inside(p, h.0)).cloned() else { return false };
         match hit {
             Hit::Copy => self.copy(line, false),
+            Hit::Answer(q, _) if q == julia::SET_UP => self.set_up_julia(),
             Hit::Answer(q, a) => {
                 self.sheet.borrow_mut().answer(&q, Some(&a));
                 self.refresh();
@@ -1729,9 +1756,14 @@ impl App {
         self.shown.borrow().iter().rev().find_map(|s| theme::zone(&s.row.text()?))
     }
     pub fn maxima_state(&self, t: &Theme) -> (String, Rgb) {
+        let (setting_up, julia) = { let s = self.sheet.borrow(); (s.julia == julia::State::SettingUp, !s.tasks.borrow().is_empty()) };
+        if (setting_up || julia) && let Some(w) = self.waiting.get() {
+            return (format!("JULIA {}{:.1} s", if setting_up { "SETS UP " } else { "" }, w.elapsed().as_secs_f64()), t.question);
+        }
         if !self.has_maxima { return ("NO MAXIMA".into(), t.error) }
         match self.waiting.get() {
             Some(w) => (format!("MAXIMA {:.1} s", w.elapsed().as_secs_f64()), t.question),
+            None if self.julia.awake() => (if self.maxima.awake() { "MAXIMA · JULIA" } else { "JULIA" }.into(), t.signal),
             None if self.maxima.awake() => ("MAXIMA".into(), t.signal),
             None => ("MAXIMA ASLEEP".into(), t.dim),
         }
@@ -2121,8 +2153,20 @@ pub fn run() {
             }
         });
     });
+    let julia = Julia::new(folder.join("julia"), |task, reply| {
+        dispatch2::DispatchQueue::main().exec_async(move || if let Some(a) = app() {
+            {
+                let mut s = a.sheet.borrow_mut();
+                // A slider asks for hundreds; those of this text stay.
+                if s.courses.len() > 30 { s.courses.clear() }
+                s.courses.insert(task, reply);
+            }
+            a.refresh();
+        });
+    });
     let a = Rc::new(App {
-        sheet: RefCell::new(Sheet { digits: settings.digits, answers: settings.answers.clone(), cache: settings.cache.clone(), ..Default::default() }),
+        julia, asked: RefCell::default(),
+        sheet: RefCell::new(Sheet { julia: julia::state(&folder.join("julia")), digits: settings.digits, answers: settings.answers.clone(), cache: settings.cache.clone(), ..Default::default() }),
         fonts: RefCell::new(Fonts::new(settings.size)),
         theme: Cell::new(theme::by_name(&settings.theme)),
         functions: RefCell::new(catalog::own()),

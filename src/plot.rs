@@ -16,8 +16,9 @@ pub enum Node {
     K(f64),
     /// A variable by its place.
     V(usize),
-    F(fn(f64) -> f64, Box<Node>),
-    G(fn(f64, f64) -> f64, Box<Node>, Box<Node>),
+    /// Functions, and their names in serve.jl
+    F(fn(f64) -> f64, &'static str, Box<Node>),
+    G(fn(f64, f64) -> f64, &'static str, Box<Node>, Box<Node>),
 }
 use Node::*;
 impl Node {
@@ -25,8 +26,20 @@ impl Node {
         match self {
             K(v) => *v,
             V(i) => x[*i],
-            F(f, a) => f(a.at(x)),
-            G(f, a, b) => f(a.at(x), b.at(x)),
+            F(f, _, a) => f(a.at(x)),
+            G(f, _, a, b) => f(a.at(x), b.at(x)),
+        }
+    }
+    /// The same for Julia; its numbers go to a list, so that the text does not depend on them.
+    pub fn julia(&self, place: &dyn Fn(usize) -> String, numbers: &mut Vec<f64>) -> String {
+        match self {
+            K(v) => { numbers.push(*v); format!("p[{}]", numbers.len()) }
+            V(i) => place(*i),
+            F(_, n, a) => format!("q_{n}({})", a.julia(place, numbers)),
+            G(_, n, a, b) => {
+                let (a, b) = (a.julia(place, numbers), b.julia(place, numbers));
+                if n.len() == 1 { format!("({a}{n}{b})") } else { format!("q_{n}({a},{b})") }
+            }
         }
     }
     pub fn zero(&self) -> bool {
@@ -152,8 +165,8 @@ pub fn compile(e: &Ex, vars: &[(String, Dim)]) -> C {
         let (a, d) = go(e)?;
         if d == NONE { Ok(a) } else { Err(format!("{what} needs a plain number, without a unit")) }
     };
-    let g = |f: fn(f64, f64) -> f64, a: Node, b: Node| G(f, Box::new(a), Box::new(b));
-    let f = |f: fn(f64) -> f64, a: Node| F(f, Box::new(a));
+    let g = |f: fn(f64, f64) -> f64, name: &'static str, a: Node, b: Node| G(f, name, Box::new(a), Box::new(b));
+    let f = |f: fn(f64) -> f64, name: &'static str, a: Node| F(f, name, Box::new(a));
     let alike = |a: (Node, Dim), b: (Node, Dim), what: &str| -> Result<(Node, Node, Dim), String> {
         if a.1 != b.1 && !(a.0.zero() && a.1 == NONE) && !(b.0.zero() && b.1 == NONE) { return Err(said(clash(&a.1, &b.1, what))) }
         let d = if a.1 == NONE { b.1 } else { a.1 };
@@ -164,35 +177,35 @@ pub fn compile(e: &Ex, vars: &[(String, Dim)]) -> C {
             let i = vars.iter().position(|v| *v.0 == **s).unwrap();
             (V(i), vars[i].1)
         }
-        Ex::Neg(a) => { let (a, d) = go(a)?; (f(|a| -a, a), d) }
-        Ex::Pct(a) => (f(|a| a / 100.0, plain(a, "%")?), NONE),
-        Ex::Fact(a) => (f(|a| gamma(a + 1.0), plain(a, "A factorial")?), NONE),
+        Ex::Neg(a) => { let (a, d) = go(a)?; (f(|a| -a, "neg", a), d) }
+        Ex::Pct(a) => (f(|a| a / 100.0, "percent", plain(a, "%")?), NONE),
+        Ex::Fact(a) => (f(|a| gamma(a + 1.0), "factorial", plain(a, "A factorial")?), NONE),
         Ex::Add(a, b) | Ex::Sub(a, b) => {
             let minus = matches!(e, Ex::Sub(..));
             if b.percent() {
                 let (a, d) = go(a)?;
-                return Ok((g(if minus { |a, b| a * (1.0 - b) } else { |a, b| a * (1.0 + b) }, a, go(b)?.0), d));
+                return Ok((g(if minus { |a, b| a * (1.0 - b) } else { |a, b| a * (1.0 + b) }, if minus { "less" } else { "more" }, a, go(b)?.0), d));
             }
             let (a, b, d) = alike(go(a)?, go(b)?, if minus { "subtract" } else { "add" })?;
-            (g(if minus { |a, b| a - b } else { |a, b| a + b }, a, b), d)
+            (g(if minus { |a, b| a - b } else { |a, b| a + b }, if minus { "-" } else { "+" }, a, b), d)
         }
         Ex::Mul(a, b) => {
             // x °C
             if let Ex::Unit(u) = &**b && let Some(o) = units::offset(u) {
                 let ((u, d), a) = (go(b)?, plain(a, "A temperature")?);
-                return Ok((g(|a, b| a * b, g(|a, b| a + b, a, K(float(&num::parse(o)))), u), d));
+                return Ok((g(|a, b| a * b, "*", g(|a, b| a + b, "+", a, K(float(&num::parse(o)))), u), d));
             }
             let ((a, c), (b, d)) = (go(a)?, go(b)?);
-            (g(|a, b| a * b, a, b), std::array::from_fn(|i| c[i] + d[i]))
+            (g(|a, b| a * b, "*", a, b), std::array::from_fn(|i| c[i] + d[i]))
         }
         Ex::Div(a, b) => {
             let ((a, c), (b, d)) = (go(a)?, go(b)?);
-            (g(|a, b| a / b, a, b), std::array::from_fn(|i| c[i] - d[i]))
+            (g(|a, b| a / b, "/", a, b), std::array::from_fn(|i| c[i] - d[i]))
         }
         Ex::Pow(a, b) => {
             let ((a, d), b) = (go(a)?, plain(b, "An exponent")?);
             let d = match b { K(k) => power_of(&d, k)?, _ if d == NONE => d, _ => return Err("The base needs a plain number, without a unit".into()) };
-            match b { K(2.0) => (f(|a| a * a, a), d), b => (g(f64::powf, a, b), d) }
+            match b { K(2.0) => (f(|a| a * a, "square", a), d), b => (g(f64::powf, "pow", a, b), d) }
         }
         Ex::Conv(a, u) => {
             let a = go(a)?;
@@ -204,59 +217,59 @@ pub fn compile(e: &Ex, vars: &[(String, Dim)]) -> C {
         Ex::Eq(..) => return Err("Only y = f(x) can be drawn so far: write the right side alone".into()),
         Ex::List(_) => return Err("A list inside a formula cannot be drawn".into()),
         Ex::Call(name, a) => {
-            let one = |h: fn(f64) -> f64| -> C { Ok((f(h, plain(&a[0], name)?), NONE)) };
+            let one = |h: fn(f64) -> f64, n: &'static str| -> C { Ok((f(h, n, plain(&a[0], name)?), NONE)) };
             match (&**name, a.len()) {
                 ("quantity", 2) => return go(&Ex::Mul(Rc::new(a[0].clone()), Rc::new(a[1].clone()))),
-                ("sqrt", 1) => { let (a, d) = go(&a[0])?; (f(f64::sqrt, a), power_of(&d, 0.5)?) }
-                ("cbrt", 1) => { let (a, d) = go(&a[0])?; (f(f64::cbrt, a), power_of(&d, 1.0 / 3.0)?) }
+                ("sqrt", 1) => { let (a, d) = go(&a[0])?; (f(f64::sqrt, "sqrt", a), power_of(&d, 0.5)?) }
+                ("cbrt", 1) => { let (a, d) = go(&a[0])?; (f(f64::cbrt, "cbrt", a), power_of(&d, 1.0 / 3.0)?) }
                 ("root", 2) => {
                     let (k, (b, d)) = (plain(&a[0], "root")?, go(&a[1])?);
                     let d = match k { K(k) => power_of(&d, 1.0 / k)?, _ if d == NONE => d, _ => return Err("This root of a unit is not possible".into()) };
-                    (g(|k, v| if v < 0.0 && k % 2.0 != 0.0 && k.fract() == 0.0 { -(-v).powf(1.0 / k) } else { v.powf(1.0 / k) }, k, b), d)
+                    (g(|k, v| if v < 0.0 && k % 2.0 != 0.0 && k.fract() == 0.0 { -(-v).powf(1.0 / k) } else { v.powf(1.0 / k) }, "root", k, b), d)
                 }
-                ("abs", 1) => { let (a, d) = go(&a[0])?; (f(f64::abs, a), d) }
-                ("sign", 1) => (f(|v| if v == 0.0 { 0.0 } else { v.signum() }, go(&a[0])?.0), NONE),
-                ("round", 2) => (g(|v, d| { let k = 10f64.powf(d); (v * k).round() / k }, plain(&a[0], "round")?, plain(&a[1], "round")?), NONE),
+                ("abs", 1) => { let (a, d) = go(&a[0])?; (f(f64::abs, "abs", a), d) }
+                ("sign", 1) => (f(|v| if v == 0.0 { 0.0 } else { v.signum() }, "sign", go(&a[0])?.0), NONE),
+                ("round", 2) => (g(|v, d| { let k = 10f64.powf(d); (v * k).round() / k }, "places", plain(&a[0], "round")?, plain(&a[1], "round")?), NONE),
                 ("min" | "max", 1..) => {
                     let mut all = a.iter().map(go);
                     let mut best = all.next().unwrap()?;
                     for q in all {
                         let (l, r, d) = alike(best, q?, "compare")?;
-                        best = (g(if &**name == "min" { |a, b| if a.is_nan() || b.is_nan() { f64::NAN } else { a.min(b) } } else { |a, b| if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) } }, l, r), d);
+                        best = (g(if &**name == "min" { |a, b| if a.is_nan() || b.is_nan() { f64::NAN } else { a.min(b) } } else { |a, b| if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) } }, if &**name == "min" { "min" } else { "max" }, l, r), d);
                     }
                     best
                 }
-                ("mod", 2) => { let (l, r, d) = alike(go(&a[0])?, go(&a[1])?, "divide")?; (g(|a, b| a - b * (a / b).floor(), l, r), d) }
-                ("atan2", 2) => { let (l, r, _) = alike(go(&a[0])?, go(&a[1])?, "compare")?; (g(f64::atan2, l, r), NONE) }
-                ("log", 2) => (g(|b, v| v.ln() / b.ln(), plain(&a[0], "log")?, plain(&a[1], "log")?), NONE),
+                ("mod", 2) => { let (l, r, d) = alike(go(&a[0])?, go(&a[1])?, "divide")?; (g(|a, b| a - b * (a / b).floor(), "mod", l, r), d) }
+                ("atan2", 2) => { let (l, r, _) = alike(go(&a[0])?, go(&a[1])?, "compare")?; (g(f64::atan2, "atan2", l, r), NONE) }
+                ("log", 2) => (g(|b, v| v.ln() / b.ln(), "logbase", plain(&a[0], "log")?, plain(&a[1], "log")?), NONE),
                 // On from here: step(t - 2 s)
-                ("step", 1) => (f(|v| if v.is_nan() { v } else if v >= 0.0 { 1.0 } else { 0.0 }, go(&a[0])?.0), NONE),
-                ("floor", 1) => one(f64::floor)?,
-                ("ceil", 1) => one(f64::ceil)?,
-                ("round", 1) => one(f64::round)?,
-                ("trunc", 1) => one(f64::trunc)?,
-                ("frac", 1) => one(f64::fract)?,
-                ("sin", 1) => one(f64::sin)?,
-                ("cos", 1) => one(f64::cos)?,
-                ("tan", 1) => one(f64::tan)?,
-                ("cot", 1) => one(|v| 1.0 / v.tan())?,
-                ("sec", 1) => one(|v| 1.0 / v.cos())?,
-                ("csc", 1) => one(|v| 1.0 / v.sin())?,
-                ("asin", 1) => one(f64::asin)?,
-                ("acos", 1) => one(f64::acos)?,
-                ("atan", 1) => one(f64::atan)?,
-                ("sinh", 1) => one(f64::sinh)?,
-                ("cosh", 1) => one(f64::cosh)?,
-                ("tanh", 1) => one(f64::tanh)?,
-                ("asinh", 1) => one(f64::asinh)?,
-                ("acosh", 1) => one(f64::acosh)?,
-                ("atanh", 1) => one(f64::atanh)?,
-                ("exp", 1) => one(f64::exp)?,
-                ("ln", 1) => one(f64::ln)?,
-                ("log", 1) => one(f64::log10)?,
-                ("log2", 1) => one(f64::log2)?,
-                ("gamma", 1) => one(gamma)?,
-                ("erf", 1) => one(erf)?,
+                ("step", 1) => (f(|v| if v.is_nan() { v } else if v >= 0.0 { 1.0 } else { 0.0 }, "step", go(&a[0])?.0), NONE),
+                ("floor", 1) => one(f64::floor, "floor")?,
+                ("ceil", 1) => one(f64::ceil, "ceil")?,
+                ("round", 1) => one(f64::round, "round")?,
+                ("trunc", 1) => one(f64::trunc, "trunc")?,
+                ("frac", 1) => one(f64::fract, "frac")?,
+                ("sin", 1) => one(f64::sin, "sin")?,
+                ("cos", 1) => one(f64::cos, "cos")?,
+                ("tan", 1) => one(f64::tan, "tan")?,
+                ("cot", 1) => one(|v| 1.0 / v.tan(), "cot")?,
+                ("sec", 1) => one(|v| 1.0 / v.cos(), "sec")?,
+                ("csc", 1) => one(|v| 1.0 / v.sin(), "csc")?,
+                ("asin", 1) => one(f64::asin, "asin")?,
+                ("acos", 1) => one(f64::acos, "acos")?,
+                ("atan", 1) => one(f64::atan, "atan")?,
+                ("sinh", 1) => one(f64::sinh, "sinh")?,
+                ("cosh", 1) => one(f64::cosh, "cosh")?,
+                ("tanh", 1) => one(f64::tanh, "tanh")?,
+                ("asinh", 1) => one(f64::asinh, "asinh")?,
+                ("acosh", 1) => one(f64::acosh, "acosh")?,
+                ("atanh", 1) => one(f64::atanh, "atanh")?,
+                ("exp", 1) => one(f64::exp, "exp")?,
+                ("ln", 1) => one(f64::ln, "ln")?,
+                ("log", 1) => one(f64::log10, "log10")?,
+                ("log2", 1) => one(f64::log2, "log2")?,
+                ("gamma", 1) => one(gamma, "gamma")?,
+                ("erf", 1) => one(erf, "erf")?,
                 _ => return Err(format!("{name} cannot be drawn")),
             }
         }

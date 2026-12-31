@@ -39,7 +39,7 @@ background when its window closes, and ⌃⌥N brings it back (decided; can be s
 |---|---|---|
 | **Quick** (Rust, inside) | numbers with 95 digits, units, constants, functions, names | there |
 | **Maxima** | symbolic mathematics | there: started when needed, stopped after 2 idle minutes |
-| **Julia** | large matrices, differential equations as numbers, optimisation, simulation | wanted. Starts slowly, so it must never be needed for simple things |
+| **Julia** | stiff systems in diagrams; later large matrices, optimisation, equations without an explicit solution | there for diagrams: started when needed, stopped after 5 idle minutes. Starts slowly, so it must never be needed for simple things |
 | **Haskell** | its spirit is in the syntax; as a core | open: what would it do that the others do not? |
 
 All cores speak through one narrow door: an expression goes in; a result, a question or a failure comes out (`maxima.rs` shows the shape).
@@ -74,7 +74,7 @@ The numogram has places for the parts (a proposal for names, not a structure to 
 1. **Sheet and language** (now): syntax, constants, matrices, the look.
 2. **Plots** (there: curves with units, zoom, live while a value above changes; no core needed). Sliders for values. Next: points, implicit curves.
 3. **Julia as a core**: `dsolve` with numbers where Maxima has no closed form; large matrices.
-4. **Diagrams**: blocks and wires as a view of a system of equations of the sheet. The text stays the truth, the diagram shows it. There: written as text, solved in Rust so that nothing has to be waited for. Drawn with the mouse as well, each change one of the text. Sliders change a number while the response is drawn anew. Next: Julia for stiff and large systems.
+4. **Diagrams**: blocks and wires as a view of a system of equations of the sheet. The text stays the truth, the diagram shows it. There: written as text, solved in Rust so that nothing has to be waited for. Drawn with the mouse as well, each change one of the text. Sliders change a number while the response is drawn anew. Julia solves the stiff ones. Next: diagrams inside diagrams, discrete time, events.
 
 Every step ends with something that is useful by itself.
 

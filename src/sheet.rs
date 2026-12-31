@@ -3,6 +3,7 @@ use crate::plot::{self, Plot, Range};
 use crate::{
     diagram::{self, Diagram},
     eval::{self, No},
+    julia,
     expr::{self, Ex, Names, Statement, Trouble, call, sym},
     maxima::{Answers, Reply, assumption, readable},
     money,
@@ -97,6 +98,10 @@ pub struct Sheet {
     pub external: External,
     /// Solved diagrams by all that went into them.
     pub solved: std::cell::RefCell<HashMap<String, Rc<Diagram>>>,
+    /// Whether Julia can be asked, what it has to do for this text, and what it found.
+    pub julia: julia::State,
+    pub tasks: std::cell::RefCell<Vec<julia::Task>>,
+    pub courses: HashMap<julia::Task, julia::Reply>,
 }
 enum Stop {
     Pending,
@@ -144,6 +149,7 @@ impl Sheet {
         let lines: Vec<&str> = text.split('\n').collect();
         let mut rows = vec![];
         let mut solved = HashMap::new();
+        self.tasks.borrow_mut().clear();
         while rows.len() < lines.len() {
             let at = rows.len();
             if let Some((name, inside)) = header(code(lines[at])) {
@@ -407,11 +413,29 @@ impl Sheet {
         if let Some(e) = first { return Err(e) }
         let key = format!("{}{:?}{:?}{}", asked.time, asked.from, asked.to, lines.iter().map(|l| format!("{:?}{:?}{:?}\n", l.left, l.typed, l.right)).collect::<String>());
         let known = self.solved.borrow().get(&key).cloned();
-        let d = match known { Some(d) => d, None => Rc::new(diagram::make(&asked, &lines, read).map_err(|(at, s)| fault(at, s))?) };
+        let d = match known {
+            Some(d) => d,
+            None => Rc::new(diagram::make(&asked, &lines, read, &|t| self.courses.get(t).cloned()).map_err(|h| match h {
+                diagram::Halt::Wrong(at, s) => fault(at, s),
+                diagram::Halt::Julia(at, task) => (at, self.for_julia(task)),
+            })?),
+        };
+        if d.by_julia { rows[lines.last().map_or(0, |l| l.at)].notes.push("solved by Julia".into()) }
         solved.insert(key, d.clone());
         let which = d.chosen(&wish).map_err(|e| fault(0, e))?;
         let p = Rc::new(plot::signals(&d, &which));
         Ok((d, p))
+    }
+    /// What stands below a diagram until Julia has solved it.
+    fn for_julia(&self, task: julia::Task) -> View {
+        const WHY: &str = "Parts of this system are far faster than others: work for Julia";
+        match &self.julia {
+            julia::State::Missing => View::Error(format!("{WHY}, which is not installed (julialang.org)"), false),
+            julia::State::Bare => View::Ask { question: julia::SET_UP.into(), text: "A stiff system: work for Julia. Its solver is set up once, that can take minutes".into() },
+            julia::State::Failed(e) => View::Ask { question: julia::SET_UP.into(), text: e.chars().take(90).collect() },
+            julia::State::SettingUp => View::Pending,
+            julia::State::Ready => { self.tasks.borrow_mut().push(task); View::Pending }
+        }
     }
     fn plot(&self, a: &[Ex], env: &Env, wanted: &mut Vec<String>) -> Result<Plot, Stop> {
         let asked = plot::asked(a).map_err(Stop::Wrong)?;

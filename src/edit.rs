@@ -452,7 +452,7 @@ mod tests {
                 let new = format!("{}\n{}", l[..h].join("\n"), e.lines.join("\n"));
                 match diagram(&new) {
                     Ok(_) => {}
-                    Err(m) => assert!(["no memory", "Cannot", "infinity", "Too many steps", "beginning"].iter().any(|w| m.contains(w)), "{op:?} on\n{text}\ngave\n{new}\n{m}"),
+                    Err(m) => assert!(["no memory", "Cannot", "infinity", "work for Julia", "beginning"].iter().any(|w| m.contains(w)), "{op:?} on\n{text}\ngave\n{new}\n{m}"),
                 }
             }
         }

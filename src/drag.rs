@@ -171,7 +171,7 @@ impl App {
             write(&w.name, &name, t.ink, left, y);
             let r = rect(left + label + size * 0.8, y - size * 0.28, size * SHORT, 1.0);
             self.draw_slider(*line, r, t, size);
-            write(&now, &digits, t.unit, r.origin.x + r.size.width + size * 0.6, y);
+            write(&format!("{now}{}", w.power), &digits, t.unit, r.origin.x + r.size.width + size * 0.6, y);
             self.sliders.above.borrow_mut().push((plot, *line, r));
             right = left - size * 1.2;
         }

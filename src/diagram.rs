@@ -1,8 +1,9 @@
 //! Diagrams: signals as lines of text, worked out over time and seen as blocks and wires.
-//! Small systems are solved here, at once; stiff or large ones are work for a core to come.
+//! Small systems are solved here, at once; stiff ones are work for Julia.
 use crate::{
     eval::{self, Shown},
     expr::{Ex, call, num as n, sym},
+    julia::{Reply, Task},
     plot::{self, Node, float},
     units::{Dim, NONE},
 };
@@ -141,6 +142,8 @@ pub struct Diagram {
     pub read: Reader,
     model: Model,
     run: Run,
+    /// Whether Julia worked it out
+    pub by_julia: bool,
     values: RefCell<Vec<f64>>,
 }
 impl PartialEq for Diagram {
@@ -167,6 +170,13 @@ impl Model {
         self.fill(t, x, v);
         for ((_, f), o) in self.states.iter().zip(out) { *o = f.at(v) }
     }
+    fn task(&self, t0: f64, t1: f64) -> Task {
+        let place = |i: usize| match self.states.iter().position(|s| s.0 == i) { _ if i == 0 => "t".into(), Some(k) => format!("u[{}]", k + 1), None => format!("a{i}") };
+        let mut numbers = vec![];
+        let mut code: Vec<String> = self.algebra.iter().map(|(i, f)| format!("a{i}={}", f.julia(&place, &mut numbers))).collect();
+        for (k, (_, f)) in self.states.iter().enumerate() { code.push(format!("d[{}]={}", k + 1, f.julia(&place, &mut numbers))) }
+        Task::new((t0, t1), &numbers, &self.start, &format!("(d,u,p,t)->begin {}; nothing end", code.join("; ")))
+    }
 }
 #[derive(Debug, Default)]
 struct Run {
@@ -181,6 +191,14 @@ enum Part {
     Transfer { num: Vec<f64>, den: Vec<f64>, gain: Dim, input: Ex },
 }
 /// Takes integrals and transfer functions out of a formula; a name `#k` stays in their place.
+/// `2 s` are seconds, except where s belongs to a transfer function.
+fn seconds(e: &Ex) -> Ex {
+    match e {
+        Ex::Mul(a, b) if matches!((&**a, &**b), (Ex::Num(_), Ex::Sym(s)) if &**s == "s") => Ex::Mul(a.clone(), Rc::new(Ex::Unit("s".into()))),
+        Ex::Call(f, a) if &**f == "tf" && a.len() == 2 => call("tf", vec![a[0].clone(), seconds(&a[1])]),
+        e => e.map(&mut seconds),
+    }
+}
 fn take_out(e: &Ex, line: usize, parts: &mut Vec<(usize, Part)>) -> Result<Ex, String> {
     let mut trouble = None;
     let mut go = |e: &Ex| take_out(e, line, parts).unwrap_or_else(|t| { trouble.get_or_insert(t); n("0") });
@@ -277,19 +295,27 @@ pub struct Asked {
     pub to: eval::Quantity,
 }
 /// Works the lines out. A mistake comes with the line it is in.
-pub fn make(asked: &Asked, lines: &[Line], read: Reader) -> Result<Diagram, (usize, String)> {
+/// Why there is no diagram: the line and what is wrong there, or what Julia has to do first.
+pub enum Halt {
+    Wrong(usize, String),
+    Julia(usize, Task),
+}
+impl std::convert::From<(usize, String)> for Halt {
+    fn from(e: (usize, String)) -> Halt { Halt::Wrong(e.0, e.1) }
+}
+pub fn make(asked: &Asked, lines: &[Line], read: Reader, julia: &dyn Fn(&Task) -> Option<Reply>) -> Result<Diagram, Halt> {
     let last = lines.last().map_or(0, |l| l.at);
     let (t0, t1) = (float(&asked.from.v), float(&asked.to.v));
     eval::same(&asked.from, &asked.to, "join").map_err(|e| (last, plot::said(e)))?;
-    if !(t0.is_finite() && t1.is_finite() && t0 < t1) { return Err((last, "Time needs a beginning and a later end: t = 0..20 s".into())) }
+    if !(t0.is_finite() && t1.is_finite() && t0 < t1) { return Err((last, "Time needs a beginning and a later end: t = 0..20 s".into()).into()) }
     let tdim = if asked.from.dim == NONE { asked.to.dim } else { asked.from.dim };
 
     // Every name once, and only states have a beginning.
     let mut seen: HashMap<String, usize> = HashMap::new();
     for l in lines {
         for x in names(std::slice::from_ref(&l.left)) {
-            if x == asked.time { return Err((l.at, format!("{x} is the time here"))) }
-            if seen.insert(x.clone(), l.at).is_some() { return Err((l.at, format!("{x} has a meaning already"))) }
+            if x == asked.time { return Err((l.at, format!("{x} is the time here")).into()) }
+            if seen.insert(x.clone(), l.at).is_some() { return Err((l.at, format!("{x} has a meaning already")).into()) }
         }
     }
     let mut parts: Vec<(usize, Part)> = vec![];
@@ -297,18 +323,20 @@ pub fn make(asked: &Asked, lines: &[Line], read: Reader) -> Result<Diagram, (usi
     // Name, line, formula: what follows from others, and what grows at a rate
     let mut follows: Vec<(String, usize, Ex)> = vec![];
     let mut grows: Vec<(String, usize, Ex)> = vec![];
+    let own_s = seen.contains_key("s");
     for l in lines {
+        let right = if own_s { l.right.clone() } else { seconds(&l.right) };
         match &l.left {
             Left::Start(x, k) => {
                 let x = rate(x, *k);
                 if !lines.iter().any(|o| matches!(&o.left, Left::Rate(y, m) if (0..*m).any(|i| rate(y, i) == x))) {
-                    return Err((l.at, "Only a signal given by its rate has a beginning: x' = …".into()));
+                    return Err((l.at, "Only a signal given by its rate has a beginning: x' = …".into()).into());
                 }
-                starts.insert(x, (l.at, l.right.clone()));
+                starts.insert(x, (l.at, right));
             }
-            Left::Signal(x) => { let e = take_out(&l.right, l.at, &mut parts).map_err(|e| (l.at, e))?; follows.push((x.clone(), l.at, e)) }
+            Left::Signal(x) => { let e = take_out(&right, l.at, &mut parts).map_err(|e| (l.at, e))?; follows.push((x.clone(), l.at, e)) }
             Left::Rate(x, k) => {
-                let e = take_out(&l.right, l.at, &mut parts).map_err(|e| (l.at, e))?;
+                let e = take_out(&right, l.at, &mut parts).map_err(|e| (l.at, e))?;
                 for i in 0..*k { grows.push((rate(x, i), l.at, if i + 1 == *k { e.clone() } else { sym(rate(x, i + 1)) })) }
             }
         }
@@ -366,7 +394,7 @@ pub fn make(asked: &Asked, lines: &[Line], read: Reader) -> Result<Diagram, (usi
             None => 0.0,
             Some((at, s)) => match plot::compile(s, &[]).map_err(|e| (*at, e))? {
                 (Node::K(v), d) => { fits(*at, Node::K(v), d, known[x].unwrap())?; v }
-                _ => return Err((*at, "A beginning is a number".into())),
+                _ => return Err((*at, "A beginning is a number".into()).into()),
             },
         });
     }
@@ -374,7 +402,7 @@ pub fn make(asked: &Asked, lines: &[Line], read: Reader) -> Result<Diagram, (usi
         let (node, d) = plot::compile(e, &vars).map_err(|e| (*at, e))?;
         open.push((x.clone(), *at, fits(*at, node, d, known[x].unwrap())?, used(e)));
     }
-    let g = |f: fn(f64, f64) -> f64, a: Node, b: Node| Node::G(f, Box::new(a), Box::new(b));
+    let g = |f: fn(f64, f64) -> f64, name: &'static str, a: Node, b: Node| Node::G(f, name, Box::new(a), Box::new(b));
     for (i, (at, p)) in parts.iter().enumerate() {
         let Part::Transfer { num, den, input, .. } = p else { continue };
         let u = plot::compile(input, &vars).map_err(|e| (*at, e))?.0;
@@ -386,8 +414,8 @@ pub fn make(asked: &Asked, lines: &[Line], read: Reader) -> Result<Diagram, (usi
         let through = b(k);
         let first = model.count;
         let state = |i: usize| Node::V(first + i);
-        let times = |k: f64, x: Node| g(|a, b| a * b, Node::K(k), x);
-        let sum = |a: Node, b: Node| g(|a, b| a + b, a, b);
+        let times = |k: f64, x: Node| g(|a, b| a * b, "*", Node::K(k), x);
+        let sum = |a: Node, b: Node| g(|a, b| a + b, "+", a, b);
         for i in 0..k {
             let f = if i + 1 < k { state(i + 1) } else { (0..k).filter(|j| a[*j] != 0.0).fold(u.clone(), |s, j| sum(s, times(-a[j], state(j)))) };
             model.states.push((first + i, f));
@@ -413,19 +441,28 @@ pub fn make(asked: &Asked, lines: &[Line], read: Reader) -> Result<Diagram, (usi
             let at = open.iter().find(|o| o.0 == way[0]).unwrap().1;
             way.retain(|w| !w.starts_with('#'));
             way.reverse();
-            return Err((at, format!("This loop has no memory: {}. An int or a tf in it gives it one", way.join(" → "))));
+            return Err((at, format!("This loop has no memory: {}. An int or a tf in it gives it one", way.join(" → "))).into());
         };
         let (x, _, node, _) = open.remove(i);
         model.algebra.push((place(&x), node));
     }
-    let run = solve(&model, t0, t1).map_err(|e| (last, e))?;
+    let (run, by_julia) = match solve(&model, t0, t1).map_err(|e| (last, e))? {
+        Some(r) => (r, false),
+        None => {
+            let task = model.task(t0, t1);
+            match julia(&task) {
+                Some(r) => { let c = r.map_err(|e| (last, e))?; (Run { t: c.t, x: c.x, f: c.f }, true) }
+                None => return Err(Halt::Julia(last, task)),
+            }
+        }
+    };
     let signals: Vec<Signal> = lines.iter().flat_map(|l| names(std::slice::from_ref(&l.left))).map(|x| Signal { dim: known[&x].unwrap(), place: place(&x), name: x }).collect();
     let blocks = blocks(lines, &signals, &asked.time);
-    Ok(Diagram { time: asked.time.clone(), tdim, tshown: asked.to.shown.clone(), span: (t0, t1), signals, blocks, read, values: RefCell::new(vec![0.0; model.count]), model, run })
+    Ok(Diagram { time: asked.time.clone(), tdim, tshown: asked.to.shown.clone(), span: (t0, t1), signals, blocks, read, values: RefCell::new(vec![0.0; model.count]), model, run, by_julia })
 }
 
-/// Dormand and Prince, 5th order with the 4th as a check of every step.
-fn solve(m: &Model, t0: f64, t1: f64) -> Result<Run, String> {
+/// Dormand and Prince, 5th order with the 4th as a check of every step. Nothing if the system is stiff.
+fn solve(m: &Model, t0: f64, t1: f64) -> Result<Option<Run>, String> {
     const C: [f64; 7] = [0.0, 0.2, 0.3, 0.8, 8.0 / 9.0, 1.0, 1.0];
     const A: [&[f64]; 7] = [
         &[], &[0.2], &[3.0 / 40.0, 9.0 / 40.0], &[44.0 / 45.0, -56.0 / 15.0, 32.0 / 9.0],
@@ -441,16 +478,16 @@ fn solve(m: &Model, t0: f64, t1: f64) -> Result<Run, String> {
     let mut f = vec![vec![0.0; k]; 7];
     m.rates(t0, &x, &mut v, &mut f[0]);
     let mut run = Run { t: vec![t0], x: x.clone(), f: f[0].clone() };
-    if k == 0 { run.t.push(t1); return Ok(run) }
+    if k == 0 { run.t.push(t1); return Ok(Some(run)) }
     if f[0].iter().any(|f| !f.is_finite()) { return Err("A rate has no value at the beginning".into()) }
     let span = t1 - t0;
     let (mut t, mut h) = (t0, span * 1e-4);
     let mut size: Vec<f64> = x.iter().map(|x| x.abs()).collect();
     let mut y = vec![0.0; k];
-    let mut steps = 0;
+    let (mut steps, mut held) = (0, 0);
     while t < t1 {
         steps += 1;
-        if steps > MOST_STEPS { return Err("Too many steps: parts of this system are far faster than others".into()) }
+        if steps > MOST_STEPS { return Ok(None) }
         // The last step must not leave a splinter.
         h = h.min(span / 300.0);
         if t + 1.01 * h >= t1 { h = t1 - t }
@@ -468,6 +505,14 @@ fn solve(m: &Model, t0: f64, t1: f64) -> Result<Run, String> {
         // A jump of a rate cannot be stepped around: a tiny step across it does no harm, unlike one towards infinity.
         let tiny = h < span * 1e-12 && (0..k).all(|i| size[i] == 0.0 || (y[i] - x[i]).abs() <= 1e-6 * size[i]);
         if miss.is_finite() && (miss <= 1.0 || tiny) && f[6].iter().chain(&y).all(|v| v.is_finite()) {
+            // Whether the step is held down by a part that has long died away (Hairer, Nørsett, Wanner), and the way is still far
+            let (a, b) = (0..k).fold((0.0, 0.0), |s, i| {
+                let w = 1.0 / (size[i].max(y[i].abs()) + 1e-300);
+                let before = x[i] + h * A[5].iter().zip(&f).map(|(a, f)| a * f[i]).sum::<f64>();
+                (s.0 + ((f[6][i] - f[5][i]) * w).powi(2), s.1 + ((y[i] - before) * w).powi(2))
+            });
+            held = if b > 0.0 && h * (a / b).sqrt() > 3.25 { held + 1 } else if held > 0 && steps % 6 == 0 { held - 1 } else { held };
+            if held > 40 && (t1 - t) / h > 8000.0 { return Ok(None) }
             t = if h == t1 - t { t1 } else { t + h };
             std::mem::swap(&mut x, &mut y);
             f.swap(0, 6);
@@ -476,12 +521,14 @@ fn solve(m: &Model, t0: f64, t1: f64) -> Result<Run, String> {
             run.x.extend(&x);
             run.f.extend(&f[0]);
         } else if h < span * 1e-13 {
+            // Stuck where it began: that is no infinity yet, Julia may know better.
+            if t - t0 < 1e-6 * span { return Ok(None) }
             // It runs off to infinity: what came before is still true.
             break;
         }
         h *= if tiny { 5.0 } else if miss.is_finite() { (0.9 * miss.max(1e-10).powf(-0.2)).clamp(0.2, 5.0) } else { 0.2 };
     }
-    Ok(run)
+    Ok(Some(run))
 }
 impl Diagram {
     /// The end of what could be worked out, if that is before the end asked for.
@@ -755,6 +802,12 @@ mod tests {
         assert!(d.text().contains("m/s"), "{}", d.text());
     }
     #[test]
+    fn seconds_or_s() {
+        near(&of("diagram(t = 0..4 s)\n  v = step(t - 2 s)"), "v", |t| if t < 2.0 { 0.0 } else { 1.0 });
+        near(&of("diagram(t = 0..4 s)\n  v = tf(1/(1 + 2s), cos(t/(1 s)) 0 + 1)"), "v", |t| 1.0 - (-t / 2.0).exp());
+        near(&of("diagram(t = 0..4)\n  s = 3 + t\n  v = 2 s"), "v", |t| 6.0 + 2.0 * t);
+    }
+    #[test]
     fn mistakes() {
         for (text, want) in [
             ("diagram(t = 0..5)\n  y = 1 - y", "This loop has no memory: y → y. An int or a tf in it gives it one"),
@@ -772,8 +825,55 @@ mod tests {
         // The solution ends where it runs off.
         let d = of("diagram(t = 0..2)\n  y' = y^2\n  y(0) = 1");
         assert!((d.stops().unwrap() - 1.0).abs() < 1e-3);
-        // Fast and slow at once is too much for this solver, and is said, not guessed.
-        assert!(matches!(view("diagram(t = 0..1)\n  x' = -1e7 (x - cos t)"), View::Error(e, _) if e.starts_with("Too many steps")));
+        // Fast and slow at once is work for Julia, and is said, not guessed.
+        assert!(matches!(view(STIFF[0].0), View::Error(e, _) if e.contains("work for Julia")));
+    }
+    const STIFF: [(&str, &str, f64, f64); 4] = [
+        ("diagram(t = 0..1)\n  x' = -1e7 (x - cos t)", "x", 1.0, 0.5403023899),
+        // Robertson's reaction; van der Pol; the values are those of a run with 1e-12
+        ("diagram(t = 0..1e5)\n  a' = -0.04 a + 1e4 b c\n  b' = 0.04 a - 1e4 b c - 3e7 b^2\n  c' = 3e7 b^2\n  a(0) = 1", "a", 1e5, 0.0178659205),
+        ("diagram(t = 0..200)\n  x'' = 100 (1 - x^2) x' - x\n  x(0) = 2", "x", 0.0, 2.0),
+        ("R = 1 Ω\nC = 1 nF\ndiagram(t = 0..1 s)\n  v = tf(1/(1 + s R C * 1 Hz), 5 V cos(t/(1 s)))", "v", 0.5, 4.38791280945),
+    ];
+    /// NUMOGRAM_JULIA=folder cargo test --release with_julia -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn with_julia() {
+        use crate::julia::{Julia, State, set_up, state};
+        let folder = std::path::PathBuf::from(std::env::var("NUMOGRAM_JULIA").expect("a folder for Julia"));
+        if state(&folder) != State::Ready { set_up(&folder).unwrap() }
+        let (tell, told) = std::sync::mpsc::channel();
+        let julia = Julia::new(folder, move |t, r| drop(tell.send((t, r))));
+        let run = |text: &str| {
+            let t = std::time::Instant::now();
+            let mut s = Sheet { digits: 12, julia: State::Ready, ..Default::default() };
+            let rows = s.run(text).0;
+            let quick = t.elapsed();
+            let tasks = s.tasks.borrow().clone();
+            assert_eq!(tasks.len(), 1, "not stiff: {text} {:?}", rows.iter().map(|r| &r.view).collect::<Vec<_>>());
+            julia.want(tasks.iter().cloned().collect());
+            julia.ask(tasks[0].clone());
+            let (task, reply) = told.recv().unwrap();
+            println!("{:.1} ms until refused, {:.0} ms in all, {:?} points", quick.as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3, reply.as_ref().map(|c| c.t.len()));
+            s.courses.insert(task, reply);
+            match s.run(text).0.into_iter().find(|r| !matches!(r.view, View::Empty | View::Value(_))).unwrap().view { View::Diagram(d, _) => d, v => panic!("{text}: {v:?}") }
+        };
+        for (text, name, at, want) in STIFF {
+            for _ in 0..2 {
+                let d = run(text);
+                let i = d.signals.iter().position(|s| s.name == name).unwrap();
+                assert!((d.at(i, at) - want).abs() < 2e-6 * want.abs(), "{text}: {} {want}", d.at(i, at));
+            }
+        }
+        // Between the steps too, and every function as it is here: x keeps close to f.
+        for f in ["sin(3t)", "cos t", "tan(t/2)", "asin(t/3)", "acos(t/3)", "atan(t)", "sinh t", "cosh t", "tanh t", "asinh t", "acosh(2 + t)", "atanh(t/3)", "exp(-t)", "ln(1 + t)", "log(1 + t)", "log2(1 + t)", "sqrt(1 + t)", "cbrt(1 + t)",
+            "abs(t - 1)", "gamma(1 + t)", "erf t", "(1 + t)^1.7", "2^t", "t^2", "(1 + t)/(2 + t) - t", "root(3, 1 + t)", "min(t, 1)", "max(t, 1)", "atan2(t, 2)", "log(3, 1 + t)", "cot(1 + t/2)", "sec(t/2)", "csc(1 + t/2)", "(1 + t)!", "step(t - 1)", "sign(t - 1)", "floor(t)", "round(t)", "mod(t, 1.5)"] {
+            let d = run(&format!("diagram(t = 0..2)\n  y = {f}\n  x' = -1e6 (x - y)"));
+            let (x, y) = (d.signals.iter().position(|s| s.name == "x").unwrap(), d.signals.iter().position(|s| s.name == "y").unwrap());
+            let worst = (1..400).map(|i| i as f64 * 0.005 + 0.0011).filter(|t| *t < 1.998).map(|t| (d.at(x, t) - d.at(y, t)).abs()).fold(0.0, f64::max);
+            assert!(worst < 2e-4, "{f}: {worst}");
+        }
+        julia.quit();
     }
     #[test]
     fn as_blocks() {

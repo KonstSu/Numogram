@@ -9,6 +9,8 @@ pub struct Written {
     pub from: usize,
     pub to: usize,
     pub value: f64,
+    /// `e3` behind it, which the slider leaves alone
+    pub power: String,
 }
 /// Only finds the number; whether nothing but a unit follows is for the parser to say.
 pub fn written(line: &str) -> Option<Written> {
@@ -22,7 +24,14 @@ pub fn written(line: &str) -> Option<Written> {
     if sign > 1 { return None }
     let digits = rest[sign..].find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len() - sign);
     let value = rest[..sign + digits].parse().ok()?;
-    Some(Written { name: name.into(), from, to: from + sign + digits, value })
+    let to = from + sign + digits;
+    let tail = &text[to..];
+    let power = tail.strip_prefix(['e', 'E']).map_or(0, |t| {
+        let sign = usize::from(t.starts_with(['-', '+']));
+        let n = t[sign..].bytes().take_while(u8::is_ascii_digit).count();
+        if n > 0 { 1 + sign + n } else { 0 }
+    });
+    Some(Written { name: name.into(), from, to, value, power: tail[..power].into() })
 }
 /// The range written after the line: `Kp = 2  # 0..10`
 fn wished(line: &str) -> Option<(f64, f64)> {
@@ -85,6 +94,7 @@ mod tests {
         assert_eq!(of("Kp = 2"), Some(("2".into(), 2.0)));
         assert_eq!(of("  θ_0=-4.70 kΩ # a = 3"), Some(("-4.70".into(), -4.7)));
         assert_eq!(of("c = 3e8 m/s"), Some(("3".into(), 3.0)));
+        assert_eq!(["a = 3e-8 m", "a = 3 e", "a = 3eV"].map(|s| written(s).unwrap().power), ["e-8", "", ""]);
         for s in ["2 + 2", "f(x) = 2", "a = b", "# a = 2", "a = --2", "x^2 = 4", "a ="] { assert_eq!(of(s), None, "{s}") }
     }
     #[test]

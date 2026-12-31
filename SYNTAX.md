@@ -160,6 +160,7 @@ as blocks and wires, and their course is drawn. Everything of the sheet can be u
 - `x'' = -4 x` with `x(0) = 1` and `x'(0) = 0`: a signal given by its rate. Without a line for it, the beginning is 0.
 - `step(t - 2)` is 0 and from t = 2 on 1.
 - `diagram((y, u), t = 0..20)` draws only these signals. Else it is the last one, with those that have the same unit.
+- Behind a number `s` are seconds, `step(t - 2 s)`; in the fraction of a `tf` it is always the s of the transfer function.
 - With units, time needs one too: `t = 0..20 s`; then `int` of volts gives volts times seconds.
 - A loop needs something with a memory, an `int` or a `tf`: `y = 1 - y` alone is no signal.
 - `0 + 0`, `2*0` or `int(0)`: the 0 waits for a wire.

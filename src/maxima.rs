@@ -247,7 +247,9 @@ fn friendly(s: &str) -> String {
 
 /// What can be answered to a question.
 pub fn choices(question: &str) -> &'static [&'static str] {
-    if question.contains("positive, negative or zero") {
+    if question == crate::julia::SET_UP {
+        &["set up"]
+    } else if question.contains("positive, negative or zero") {
         &["positive", "negative", "zero"]
     } else if question.contains("positive or negative") {
         &["positive", "negative"]
